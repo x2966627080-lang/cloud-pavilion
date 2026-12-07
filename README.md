@@ -13,6 +13,13 @@
 
 本项目基于 [Miriy-been/cloud-pavilion](https://github.com/Miriy-been/cloud-pavilion)（MIT）二次开发。原作者做的功能框架是完整的，但操作方式不太贴合手机上的使用习惯——返回经常跳错地方、多选要点好几层菜单、手机相册和网盘各管各的。所以这一版保留了原有功能，重点把**日常操作的路数理顺**，用起来顺手一点。
 
+## 下载
+
+APK 放在 [Releases](https://github.com/x2966627080-lang/cloud-pavilion/releases)：
+
+- 最新版：[v1.5.29](https://github.com/x2966627080-lang/cloud-pavilion/releases/tag/v1.5.29)（约 38MB，支持 armeabi-v7a / arm64-v8a，Android 7.0 以上）
+- 从 v1.5.21 及更早版本升级，需要**先卸载再装**（签名换过）；v1.5.22 之后可以直接覆盖升级
+
 ## 主要特点
 
 - **相册直连手机本地**：按日期分组的本机相册，2~6 列可调，点开有放大动画，按住一划就能多选，一批照片能直接上传到指定目录。
