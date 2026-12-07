@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -15,7 +16,7 @@ import 'UploadForegroundService.dart';
 /// 后台上传任务管理器（全局单例）
 /// 上传在后台执行，不阻塞页面；任务增删 / 状态变化时通知监听者，
 /// 进度高频回调时进行节流通知。
-/// 多文件支持**并行上传**：按队列依次分发，同时最多并行 _maxConcurrent 个（默认 5，
+/// 多文件支持**并行上传**：按队列依次分发，同时最多并行 _maxConcurrent 个（默认 5，上限 100，
 /// 可自定义 1~20）。排队中的任务状态同为「上传中」，但一次只启动限定的并发数，
 /// 避免一次性并发过多导致服务端报错。
 class UploadManager extends ChangeNotifier {
@@ -36,6 +37,10 @@ class UploadManager extends ChangeNotifier {
 
   final List<UploadTaskModel> tasks = [];
   final Map<UploadTaskModel, CancelToken> _tokens = {};
+
+  /// 「等待上传结束」的挂单（用于先备份再删除这类必须拿到上传结果的流程）。
+  /// 任务进入终态（完成 / 失败 / 暂停 / 被移除）时 complete。
+  final Map<UploadTaskModel, Completer<UploadTaskModel>> _waiters = {};
 
   /// 每个任务当前创建的上传会话（session_id），用于取消 / 失败时释放服务器端占用的名称
   final Map<UploadTaskModel, String> _sessions = {};
@@ -128,7 +133,14 @@ class UploadManager extends ChangeNotifier {
   Future<void> restore() async {
     // 加载自定义并行数量（全局设置）
     final saved = await SpUtils.getInt('uploadConcurrency', 5);
-    _maxConcurrent = saved.clamp(1, 20).toInt();
+    _maxConcurrent = saved.clamp(1, 100).toInt();
+    // 一次性把并发提到 100（服务端 max_parallel_transfer 已改成 100）；
+    // 只迁移一次，之后以用户手动设置的值为准
+    if (!await SpUtils.getBool('uploadConc100')) {
+      _maxConcurrent = 100;
+      SpUtils.setInt('uploadConcurrency', 100);
+      SpUtils.setBool('uploadConc100', true);
+    }
     final raw = await SpUtils.getString(await _tasksKey());
     if (raw.isEmpty) return;
     try {
@@ -186,6 +198,8 @@ class UploadManager extends ChangeNotifier {
         t.status = UploadStatus.paused;
         _tokens.remove(t)?.cancel();
       }
+      // 切号前结束等待挂单：等待方据任务状态即可判定为「未完成」
+      _finishWaiters(t);
     }
     tasks.clear();
     _queue.clear();
@@ -212,16 +226,53 @@ class UploadManager extends ChangeNotifier {
     required String sourcePath,
     required int size,
   }) async {
+    _startTask(UploadTaskModel(
+      name: name,
+      uri: uri,
+      sourcePath: sourcePath,
+      size: size,
+    ));
+  }
+
+  /// 开始上传并**等待该任务进入终态**，返回最终的任务对象（判断 status）。
+  ///
+  /// 供「先把原文件备份到云端、成功后才删本地」这类流程使用：
+  /// 只有 `task.status == UploadStatus.finished` 才算真正传完。
+  /// [onStarted] 在任务入队后立即回调，调用方可用返回的任务对象读取实时进度。
+  Future<UploadTaskModel> startUploadAndWait({
+    required String name,
+    required String uri,
+    required String sourcePath,
+    required int size,
+    void Function(UploadTaskModel task)? onStarted,
+  }) {
     final task = UploadTaskModel(
       name: name,
       uri: uri,
       sourcePath: sourcePath,
       size: size,
     );
+    // 先登记挂单再入队：任务可能在 _pump 的同步段内就失败（源文件为空），
+    // 若先入队后登记，_finishWaiters 找不到挂单，调用方会永远等下去。
+    final done = Completer<UploadTaskModel>();
+    _waiters[task] = done;
+    _startTask(task);
+    onStarted?.call(task);
+    return done.future;
+  }
+
+  /// 任务入队并触发分发（统一入口，保证挂单 / 回调顺序一致）
+  void _startTask(UploadTaskModel task) {
     tasks.add(task);
     _queue.add(task);
     _notifyImmediate();
     _pump();
+  }
+
+  /// 结束某个任务的等待挂单（任务已进入终态，或即将从列表移除）
+  void _finishWaiters(UploadTaskModel task) {
+    final done = _waiters.remove(task);
+    if (done != null && !done.isCompleted) done.complete(task);
   }
 
   /// 暂停上传（排队中的任务被跳过，进行中的任务中断）
@@ -233,6 +284,9 @@ class UploadManager extends ChangeNotifier {
     task.status = UploadStatus.paused;
     _tokens.remove(task)?.cancel();
     _speed.remove(task);
+    // 仍在排队（尚未真正开始）的任务不会走到 _runUpload 的 finally，
+    // 这里直接结束挂单，避免等待方卡死
+    _finishWaiters(task);
     _notifyImmediate();
   }
 
@@ -245,6 +299,8 @@ class UploadManager extends ChangeNotifier {
     final sessionId = task.sessionId;
     tasks.remove(task);
     _queue.remove(task);
+    // 任务被放弃：结束可能存在的等待挂单，避免调用方永久卡住
+    _finishWaiters(task);
     // 释放服务端会话：放弃续传后目标 URI 不应再被占用
     if (sessionId != null && sessionId.isNotEmpty) {
       try {
@@ -290,9 +346,9 @@ class UploadManager extends ChangeNotifier {
     }
   }
 
-  /// 设置最大并行上传数量（1~20），持久化并立即应用
+  /// 设置最大并行上传数量（1~100），持久化并立即应用
   void setMaxConcurrent(int n) {
-    final v = n.clamp(1, 20).toInt();
+    final v = n.clamp(1, 100).toInt();
     if (v == _maxConcurrent) return;
     _maxConcurrent = v;
     SpUtils.setInt('uploadConcurrency', _maxConcurrent);
@@ -339,6 +395,16 @@ class UploadManager extends ChangeNotifier {
     _tokens[task] = token;
     _speed[task] = _SpeedState();
     final f = File(task.sourcePath);
+    // 源文件缺失 / 为 0 字节时直接判失败：
+    // 否则会按 size 建好会话却读不到任何字节，最后在云端留下一个空文件。
+    if (!f.existsSync() || f.lengthSync() <= 0) {
+      task.status = UploadStatus.failed;
+      task.error = '源文件已丢失或为空';
+      _tokens.remove(task);
+      _finishWaiters(task);
+      _notifyImmediate();
+      return;
+    }
     try {
       // 续传判定：会话仍有效则复用，跳过已上传分片；否则新建会话从头传
       UploadSessionInfo session;
@@ -403,6 +469,7 @@ class UploadManager extends ChangeNotifier {
       _tokens.remove(task);
       _speed.remove(task);
       _sessions.remove(task); // 上传成功时仅清引用，不删服务端会话
+      _finishWaiters(task);
       _notifyImmediate();
       // 任务已进入终态：目录内容可能已变化，通知文件列表页刷新一次
       listChanged.value++;

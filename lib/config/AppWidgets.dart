@@ -3,13 +3,14 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:cloudpavilion/util/ImageDiskCache.dart';
 
 import '../api/FileApi.dart';
 import '../enums/FileType.dart';
 import '../model/FileItemModel.dart';
 import '../util/ErrorText.dart';
 import 'AppTheme.dart';
+import 'BarSkin.dart';
 
 /// 页面水平留白
 const double pagePad = 18;
@@ -120,6 +121,43 @@ class PageHeader extends StatelessWidget {
                 )),
         ],
       ),
+    );
+  }
+}
+
+/// 顶栏背景带：铺满整行（含状态栏区域）的顶栏皮肤。
+///
+/// 默认顶栏色等于页面主背景，所以不加个性化时看不出任何差别；
+/// 用户在「个性化」里单独设置了顶栏色 / 顶栏图后，这一带就会变成指定样式。
+class HeaderBand extends StatelessWidget {
+  final Widget child;
+
+  /// 内部留白（水平边距等），等价于原来包一层 Container 的 padding
+  final EdgeInsetsGeometry? padding;
+
+  const HeaderBand({super.key, required this.child, this.padding});
+
+  @override
+  Widget build(BuildContext context) {
+    return BarSkin(
+      header: true,
+      child: padding == null
+          ? child
+          : Padding(padding: padding!, child: child),
+    );
+  }
+}
+
+/// 只画顶栏皮肤、不带内容的图层（给 AppBar 的 flexibleSpace 用）
+class HeaderSkinLayer extends StatelessWidget {
+  const HeaderSkinLayer({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const BarSkin(
+      header: true,
+      expand: true,
+      child: SizedBox.expand(),
     );
   }
 }
@@ -371,7 +409,6 @@ class CachedImage extends StatefulWidget {
 }
 
 class _CachedImageState extends State<CachedImage> {
-  static final BaseCacheManager _cache = DefaultCacheManager();
   File? _file;
   Object? _error;
 
@@ -390,9 +427,9 @@ class _CachedImageState extends State<CachedImage> {
   Future<void> _load() async {
     final url = widget.url;
     try {
-      // 内存缓存优先，未命中再走磁盘/网络下载（同一缓存实例，取到即本地文件）
-      final memory = await _cache.getFileFromMemory(url);
-      final file = memory?.file ?? await _cache.getSingleFile(url);
+      // 自管磁盘缓存：命中直接读文件，未命中才下载（按总字节数 LRU，5GB → 4GB）
+      final file = await ImageDiskCache.get(url) ??
+          await ImageDiskCache.fetch(url);
       if (!mounted || url != widget.url) return;
       setState(() {
         _file = file;

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
+import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/enums/FileType.dart';
@@ -9,6 +10,8 @@ import 'package:cloudpavilion/page/index/FileSelectionMixin.dart';
 import 'package:cloudpavilion/page/preview/AudioPlayerPage.dart';
 import 'package:cloudpavilion/page/preview/PreviewPage.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
+import 'package:cloudpavilion/util/AppRoute.dart';
+import 'package:cloudpavilion/util/CategoryFilter.dart';
 import 'package:cloudpavilion/util/ErrorText.dart';
 import '../../util/SpUtils.dart';
 
@@ -86,20 +89,22 @@ class _CategoryPageState extends State<CategoryPage>
       backgroundColor: AppColors.bg,
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: pagePad),
-            child: PageHeader(
-              title: '分类',
-              subtitle: '按文件类型快速筛选',
-              actions: [
-                // 视图切换：当前为网格时显示列表图标，反之显示网格图标（与存储页一致）
-                IconTile(
-                  icon: _isGridView
-                      ? Icons.view_list_outlined
-                      : Icons.grid_view_outlined,
-                  onTap: _toggleView,
-                ),
-              ],
+          HeaderBand(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: pagePad),
+              child: PageHeader(
+                title: '分类',
+                subtitle: '按文件类型快速筛选',
+                actions: [
+                  // 视图切换：当前为网格时显示列表图标，反之显示网格图标（与存储页一致）
+                  IconTile(
+                    icon: _isGridView
+                        ? Icons.view_list_outlined
+                        : Icons.grid_view_outlined,
+                    onTap: _toggleView,
+                  ),
+                ],
+              ),
             ),
           ),
           Expanded(
@@ -139,7 +144,7 @@ class _CategoryPageState extends State<CategoryPage>
     return GestureDetector(
       onTap: () => Navigator.push(
         context,
-        MaterialPageRoute(
+        AppRoute(
           builder: (_) => CategoryFilesPage(
             category: item.cat,
             title: item.title,
@@ -282,7 +287,22 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
   void initState() {
     super.initState();
     _loadView();
-    _load();
+    // 先载入「分类里不显示」清单，避免首帧把已隐藏的杂图也拉出来
+    CategoryFilter.instance.ensureLoaded().then((_) {
+      if (mounted) _load(showLoading: false, useCache: false);
+    });
+    CategoryFilter.instance.addListener(_onFilterChanged);
+  }
+
+  /// 隐藏清单变了（在存储页里刚隐藏 / 恢复过）→ 重新拉一次列表
+  void _onFilterChanged() {
+    if (mounted) _load(showLoading: false, useCache: false);
+  }
+
+  @override
+  void dispose() {
+    CategoryFilter.instance.removeListener(_onFilterChanged);
+    super.dispose();
   }
 
   /// 恢复全局文件视图模式 + 分类画廊模式
@@ -345,8 +365,11 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
           useCache: useCache);
       if (!mounted) return;
       final page = FileListPage.fromData(data);
+      // 过滤掉「已在分类里隐藏」的文件 / 文件夹（本地清单，服务端无此概念）
+      final visible = CategoryFilter.instance
+          .filterItems(page.items, (FileItemModel e) => e.path);
       setState(() {
-        _items = page.items;
+        _items = visible;
         _nextToken = page.nextToken;
         _loading = false;
       });
@@ -377,8 +400,10 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
       if (!mounted) return;
       final page =
           FileListPage.fromData(data, loadedBefore: _items.length);
+      final visible = CategoryFilter.instance
+          .filterItems(page.items, (FileItemModel e) => e.path);
       setState(() {
-        _items = [..._items, ...page.items];
+        _items = [..._items, ...visible];
         _nextToken = page.nextToken;
       });
       if (page.items.isEmpty) setState(() => _nextToken = '');
@@ -409,15 +434,13 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
       );
       return;
     }
-    final refreshed = await Navigator.push<bool>(
+    final refreshed = await Navigator.push<bool?>(
       context,
-      MaterialPageRoute(
-        builder: (_) => PreviewPage(
-          fileUri: obj.path,
-          fileName: obj.name,
-          siblings: _items,
-          initialIndex: _items.indexOf(obj),
-        ),
+      PreviewPage.route(
+        fileUri: obj.path,
+        fileName: obj.name,
+        siblings: _items,
+        initialIndex: _items.indexOf(obj),
       ),
     );
     if (refreshed == true && mounted) afterAction();
@@ -433,48 +456,52 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
         // 多选模式下返回键优先退出多选
         exitSelection();
       },
-      child: Scaffold(
-        backgroundColor: AppColors.bg,
+      child: AppPageSurface(
+          child: Scaffold(
+        // 背景由 AppPageSurface 自己铺（含自定义背景图），转场期间不会透出下层
+        backgroundColor: Colors.transparent,
         body: Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: pagePad),
-              child: selectionMode
-                  ? PageHeader(
-                      leading: IconTile(
-                        icon: Icons.close,
-                        onTap: exitSelection,
-                      ),
-                      title: '已选 ${selected.length} 项',
-                      actions: [
-                        TextButton(
-                          onPressed: () => selectAll(_items),
-                          style: TextButton.styleFrom(
-                            foregroundColor: AppColors.primary,
-                            textStyle: const TextStyle(
-                                fontSize: 13, fontWeight: FontWeight.w600),
+            HeaderBand(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: pagePad),
+                child: selectionMode
+                    ? PageHeader(
+                        leading: IconTile(
+                          icon: Icons.close,
+                          onTap: exitSelection,
+                        ),
+                        title: '已选 ${selected.length} 项',
+                        actions: [
+                          TextButton(
+                            onPressed: () => selectAll(_items),
+                            style: TextButton.styleFrom(
+                              foregroundColor: AppColors.primary,
+                              textStyle: const TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w600),
+                            ),
+                            child: const Text('全选'),
                           ),
-                          child: const Text('全选'),
+                        ],
+                      )
+                    : PageHeader(
+                        title: widget.title,
+                        secondary: true,
+                        leading: IconTile(
+                          icon: Icons.arrow_back_ios_new,
+                          filled: false,
+                          compact: true,
+                          onTap: () => Navigator.pop(context),
                         ),
-                      ],
-                    )
-                  : PageHeader(
-                      title: widget.title,
-                      secondary: true,
-                      leading: IconTile(
-                        icon: Icons.arrow_back_ios_new,
-                        filled: false,
-                        compact: true,
-                        onTap: () => Navigator.pop(context),
+                        actions: [
+                          // 视图切换：图片 / 视频分类三态循环（列表→网格→画廊），其余分类列表 / 网格切换
+                          IconTile(
+                            icon: _viewIcon,
+                            onTap: _cycleView,
+                          ),
+                        ],
                       ),
-                      actions: [
-                        // 视图切换：图片 / 视频分类三态循环（列表→网格→画廊），其余分类列表 / 网格切换
-                        IconTile(
-                          icon: _viewIcon,
-                          onTap: _cycleView,
-                        ),
-                      ],
-                    ),
+              ),
             ),
           Expanded(
             child: _loading
@@ -650,6 +677,7 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
         ],
       ),
       bottomNavigationBar: selectionMode ? buildActionBar() : null,
+          ),
       ),
     );
   }

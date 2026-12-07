@@ -34,6 +34,47 @@ class PreviewPage extends StatefulWidget {
     this.initialIndex = 0,
   });
 
+  /// 打开预览页的专用路由。
+  ///
+  /// 不直接用 [MaterialPageRoute]：默认转场是「淡入 + 缩放」，动画期间
+  /// 上下两层页面都不是完全不透明，铺在 Navigator 底下的自定义背景图
+  /// 会从缝里透出来（看起来就是开图时背景闪一下）。这里先用查看器自己的
+  /// 底色铺满整屏当垫底，再做淡入缩放，转场全程都不会露出底层背景。
+  static Route<bool?> route({
+    required String fileUri,
+    required String fileName,
+    List<FileItemModel>? siblings,
+    int initialIndex = 0,
+  }) {
+    return PageRouteBuilder<bool?>(
+      transitionDuration: const Duration(milliseconds: 220),
+      reverseTransitionDuration: const Duration(milliseconds: 200),
+      pageBuilder: (_, __, ___) => PreviewPage(
+        fileUri: fileUri,
+        fileName: fileName,
+        siblings: siblings,
+        initialIndex: initialIndex,
+      ),
+      transitionsBuilder: (context, animation, secondary, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return ColoredBox(
+          // 垫底：整个转场期间都是查看器底色，绝不漏出 App 背景图
+          color: AppColors.solidBg,
+          // 只做轻微缩放，不做淡入淡出：淡出会把下面那层重新透出来，
+          // 恰恰就是「背景闪一下」的来源
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.97, end: 1).animate(curved),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
   @override
   State<PreviewPage> createState() => _PreviewPageState();
 }
@@ -48,6 +89,20 @@ class _PreviewPageState extends State<PreviewPage> {
   bool _editing = false;
   bool _editLoading = false;
   bool _immersive = false;
+
+  /// 当前图片是否处于放大状态。放大时禁用 PageView 横滑，
+  /// 否则 PageView 的横滑识别器会抢走多指手势：
+  /// 表现为「放大后无法双指缩小」「拖动画面变成翻页」
+  bool _zoomed = false;
+
+  /// 视频全屏播放中（横屏 + 隐藏顶栏 / 操作栏）
+  bool _videoFullscreen = false;
+
+  /// 全屏时视频控件的显隐
+  bool _fsControls = true;
+
+  /// 每张图片各自的缩放状态：放大后翻页需要把离开的那张复位
+  final Map<String, GlobalKey<_ZoomableImageViewState>> _zoomKeys = {};
 
   /// 视频控制条拖拽中的临时进度（毫秒），松手后 seek 并清空
   double? _dragValue;
@@ -99,11 +154,34 @@ class _PreviewPageState extends State<PreviewPage> {
 
   @override
   void dispose() {
+    // 全屏状态下直接离开页面（如被系统销毁）时把方向 / 系统栏还原
+    if (_videoFullscreen) _restoreSystemUi();
     _videoController?.dispose();
     _editController.dispose();
     _pageController.dispose();
     super.dispose();
   }
+
+  /// 图片缩放状态变化回调：仅当前图片生效，放大时锁定翻页
+  void _onImageZoomChanged(String path, bool zoomed) {
+    if (path != _current.path || zoomed == _zoomed) return;
+    setState(() => _zoomed = zoomed);
+  }
+
+  /// 放大状态下拖到图片边缘继续划：翻到上 / 下一张
+  /// （PageView 此时已禁用，翻页由图片自己发起）
+  void _pageBySwipe(int delta) {
+    final target = _index + delta;
+    if (target < 0 || target >= _items.length) return;
+    _pageController.animateToPage(
+      target,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  /// 把某张图片的缩放矩阵复位到 1x
+  void _resetZoom(String path) => _zoomKeys[path]?.currentState?.resetZoom();
 
   /// 为当前文件初始化视频播放器（切换文件时重建）
   void _setupVideo() {
@@ -411,10 +489,14 @@ class _PreviewPageState extends State<PreviewPage> {
   Widget build(BuildContext context) {
     // 订阅主题：深浅色切换时重建预览页配色
     Theme.of(context);
+    // 全屏视频：独立渲染，顶栏 / 操作栏整体撤出
+    if (_videoFullscreen && _isVideo) return _buildFullscreenVideo();
     // 顶栏 / 操作栏作为浮层叠加在内容之上（沉浸时滑出），
     // 内容区始终占满屏幕，避免收起控制栏时图片发生位移
     return Scaffold(
-      backgroundColor: AppColors.bg,
+      // 不透明底：开着自定义背景图时 AppColors.bg 是透明的，
+      // 图片解码完成前的那几帧会露出底层背景图（= 背景闪一下）
+      backgroundColor: AppColors.solidBg,
       body: Stack(
         children: [
           Positioned.fill(
@@ -423,9 +505,21 @@ class _PreviewPageState extends State<PreviewPage> {
                 : (_hasSiblings
                     ? PageView.builder(
                         controller: _pageController,
+                        // 图片放大期间禁止翻页，把横向手势完整让给 InteractiveViewer，
+                        // 这样拖动平移、双指缩小都能正常工作；
+                        // 翻页改由图片拖到边缘后自行发起（见 _pageBySwipe）
+                        physics: _zoomed
+                            ? const NeverScrollableScrollPhysics()
+                            : null,
                         onPageChanged: (i) {
+                          final prev = _current.path;
                           _setImmersive(false);
-                          setState(() => _index = i);
+                          setState(() {
+                            _index = i;
+                            _zoomed = false;
+                          });
+                          // 离开的那张复位，避免回来时还是放大状态
+                          _resetZoom(prev);
                           _setupVideo();
                         },
                         itemCount: _items.length,
@@ -515,24 +609,38 @@ class _PreviewPageState extends State<PreviewPage> {
   }
 
   Widget _buildImagePage(FileItemModel item) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => _setImmersive(!_immersive),
-      child: FutureBuilder<String>(
-        future: _urlOf(item.path),
-        builder: (context, snapshot) {
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          return InteractiveViewer(
-            maxScale: 5,
-            child: Center(
-              child: Image.network(snapshot.data!, fit: BoxFit.contain),
-            ),
-          );
-        },
-      ),
+    return FutureBuilder<String>(
+      future: _urlOf(item.path),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        // 每张图片固定一个 key：既保证翻页后不复用上一张的缩放矩阵，
+        // 也让父级能在翻页后把它们复位
+        return _ZoomableImageView(
+          key: _zoomKeys.putIfAbsent(
+              item.path, () => GlobalKey<_ZoomableImageViewState>()),
+          url: snapshot.data!,
+          path: item.path,
+          onTap: () => _setImmersive(!_immersive),
+          onZoomChanged: _onImageZoomChanged,
+          onEdgeSwipe: _pageBySwipe,
+          onLoadFailed: () => _retryPreviewUrl(item.path),
+          retriedAlready: _retriedPaths.contains(item.path),
+        );
+      },
     );
+  }
+
+  /// 预览图加载失败（常见于服务端返回 200 + 0 字节的旧直链）时，
+  /// 丢掉缓存的直链重新取一次；同一张图最多自动重试一次，避免死循环
+  final Set<String> _retriedPaths = {};
+  void _retryPreviewUrl(String path) {
+    if (_retriedPaths.contains(path)) return;
+    _retriedPaths.add(path);
+    _urls.remove(path);
+    FileApi.invalidateUrlCache(path, download: false);
+    if (mounted) setState(() {});
   }
 
   Widget _buildVideoPage(FileItemModel item) {
@@ -625,6 +733,12 @@ class _PreviewPageState extends State<PreviewPage> {
                             : Icons.volume_off,
                         onTap: _toggleVolume,
                       ),
+                      _ctrlIconButton(
+                        icon: _videoFullscreen
+                            ? Icons.fullscreen_exit
+                            : Icons.fullscreen,
+                        onTap: _toggleVideoFullscreen,
+                      ),
                     ],
                   ),
                 );
@@ -662,9 +776,114 @@ class _PreviewPageState extends State<PreviewPage> {
     }
   }
 
+  /// 进入 / 退出视频全屏：横屏 + 隐藏系统栏，只有画面和悬浮控制条
+  void _toggleVideoFullscreen() {
+    final next = !_videoFullscreen;
+    setState(() {
+      _videoFullscreen = next;
+      _fsControls = true;
+    });
+    if (next) {
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      _restoreSystemUi();
+    }
+  }
+
+  /// 还原屏幕方向与系统栏（退出全屏、离开预览页时调用）
+  /// 本 App 全站竖屏（AndroidManifest 锁定 portrait），所以固定回竖屏，
+  /// 不能放开成 DeviceOrientation.values —— 否则退出全屏后会跟着重力横过去。
+  void _restoreSystemUi() {
+    SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);
+  }
+
+  /// 全屏视频画面：黑底铺满，点击画面显隐控件
+  Widget _buildFullscreenVideo() {
+    final c = _videoController;
+    final Widget stage;
+    if (c != null && c.value.isInitialized) {
+      stage = Center(
+        child: AspectRatio(
+          aspectRatio: c.value.aspectRatio,
+          child: VideoPlayer(c),
+        ),
+      );
+    } else {
+      stage = const Center(child: CircularProgressIndicator());
+    }
+    return PopScope(
+      // 全屏时返回键先退出全屏，而不是直接关掉预览页
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _toggleVideoFullscreen();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => setState(() => _fsControls = !_fsControls),
+          child: Stack(
+            children: [
+              Positioned.fill(child: stage),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 200),
+                  opacity: _fsControls ? 1 : 0,
+                  child: IgnorePointer(
+                    ignoring: !_fsControls,
+                    child: SafeArea(
+                      bottom: false,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: IconButton(
+                          icon: const Icon(Icons.fullscreen_exit),
+                          color: Colors.white,
+                          tooltip: '退出全屏',
+                          onPressed: _toggleVideoFullscreen,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (c != null && c.value.isInitialized)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 200),
+                    opacity: _fsControls ? 1 : 0,
+                    child: IgnorePointer(
+                      ignoring: !_fsControls,
+                      child: SafeArea(
+                        top: false,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                          child: _buildVideoControls(c),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 视频时长格式化：mm:ss，超过 1 小时为 h:mm:ss
-  String _fmt(Duration d) {
-    if (d.isNegative) d = Duration.zero;
+  String _fmt(Duration d) {    if (d.isNegative) d = Duration.zero;
     final h = d.inHours;
     final m = d.inMinutes.remainder(60);
     final s = d.inSeconds.remainder(60);
@@ -865,6 +1084,207 @@ class _PreviewAction extends StatelessWidget {
                     fontSize: 11.5,
                     color: danger ? AppColors.danger : AppColors.ink2)),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 可缩放图片：双指缩放、放大后拖动平移、双击切换 1x / 2.5x。
+/// 自身持有 TransformationController（每张图片各一份），
+/// 并把「是否已放大」上报给父级，由父级决定 PageView 能否横滑。
+class _ZoomableImageView extends StatefulWidget {
+  final String url;
+  final String path;
+  final VoidCallback onTap;
+  final void Function(String path, bool zoomed) onZoomChanged;
+
+  /// 放大后拖到边缘继续划：-1 上一张 / +1 下一张
+  final void Function(int delta) onEdgeSwipe;
+
+  /// 图片加载失败（服务端 200 + 0 字节 / 网络异常）时回调，父级换直链重试
+  final VoidCallback? onLoadFailed;
+
+  /// 父级是否已经换过直链重试过了（用于区分文案，避免一直显示「正在重试」）
+  final bool retriedAlready;
+
+  const _ZoomableImageView({
+    super.key,
+    required this.url,
+    required this.path,
+    required this.onTap,
+    required this.onZoomChanged,
+    required this.onEdgeSwipe,
+    this.onLoadFailed,
+    this.retriedAlready = false,
+  });
+
+  @override
+  State<_ZoomableImageView> createState() => _ZoomableImageViewState();
+}
+
+class _ZoomableImageViewState extends State<_ZoomableImageView> {
+  final TransformationController _tc = TransformationController();
+
+  /// 判定「已放大」的阈值：留一点余量，避免回弹到 1.0 时反复抖动
+  static const double _zoomThreshold = 1.01;
+  static const double _maxScale = 5;
+  static const double _doubleTapScale = 2.5;
+
+  /// 放大状态下，横向累计拖动超过该距离且已顶到图片边缘 → 翻页
+  static const double _edgeSwipeThreshold = 56;
+
+  Offset _doubleTapPos = Offset.zero;
+
+  /// 当前按下的手指数 / 本次手势累计横向位移 / 是否出现过多指
+  int _pointers = 0;
+  double _dragDx = 0;
+  bool _multiTouch = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tc.addListener(_handleTransform);
+  }
+
+  @override
+  void dispose() {
+    _tc.removeListener(_handleTransform);
+    _tc.dispose();
+    super.dispose();
+  }
+
+  double get _scale => _tc.value.getMaxScaleOnAxis();
+  bool get _isZoomed => _scale > _zoomThreshold;
+
+  /// 供父级在翻页后把这张图复位
+  void resetZoom() {
+    if (_tc.value != Matrix4.identity()) _tc.value = Matrix4.identity();
+  }
+
+  void _handleTransform() {
+    // 手势未结束前不撤掉「已放大」锁：双指往回收的过程中缩放会短暂回到 1.0，
+    // 若此刻立刻把 PageView 的横滑还回去，剩下的手指会被它抢走，
+    // 表现就是「放大之后缩不回去 / 一收就翻页」。等手抬起再解锁（见 _onPointerDone）。
+    if (!_isZoomed && _pointers > 0) return;
+    widget.onZoomChanged(widget.path, _isZoomed);
+  }
+
+  /// 双击：已放大则还原，否则以点击位置为中心放大
+  void _handleDoubleTap() {
+    if (_isZoomed) {
+      resetZoom();
+      return;
+    }
+    const s = _doubleTapScale;
+    final m = Matrix4.identity()
+      ..setEntry(0, 0, s)
+      ..setEntry(1, 1, s)
+      // 让点击位置在缩放前后保持不动：t = p * (1 - s)
+      ..setEntry(0, 3, _doubleTapPos.dx * (1 - s))
+      ..setEntry(1, 3, _doubleTapPos.dy * (1 - s));
+    _tc.value = m;
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    _pointers++;
+    if (_pointers == 1) {
+      _dragDx = 0;
+      _multiTouch = false;
+    } else {
+      _multiTouch = true;
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    // 只统计单指横移，双指缩放不参与翻页判定
+    if (_pointers == 1 && !_multiTouch) _dragDx += e.delta.dx;
+  }
+
+  void _onPointerDone(PointerEvent e) {
+    if (_pointers > 0) _pointers--;
+    if (_pointers > 0) return;
+    // 手全部抬起：补一次缩放状态上报（手势中可能被 _handleTransform 跳过），
+    // 让父级在确实回到 1x 时恢复 PageView 横滑
+    widget.onZoomChanged(widget.path, _isZoomed);
+    _maybeSwipeToSibling();
+  }
+
+  /// 放大后拖到图片左右边缘仍继续划 → 交给父级翻页。
+  /// InteractiveViewer 会把平移夹在边界内，所以「顶到边界 + 有横向位移」
+  /// 正是用户想翻页的信号。
+  void _maybeSwipeToSibling() {
+    final dx = _dragDx;
+    _dragDx = 0;
+    if (!_isZoomed || _multiTouch) return;
+    if (dx.abs() < _edgeSwipeThreshold) return;
+    final width = context.size?.width ?? 0;
+    if (width <= 0) return;
+    final tx = _tc.value.getTranslation().x;
+    // 平移范围：minTx = 右边缘贴合，0 = 左边缘贴合
+    final minTx = width * (1 - _scale);
+    const eps = 2.0;
+    if (dx < 0 && tx <= minTx + eps) {
+      widget.onEdgeSwipe(1); // 向左划 → 下一张
+    } else if (dx > 0 && tx >= -eps) {
+      widget.onEdgeSwipe(-1); // 向右划 → 上一张
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Listener 只旁听指针事件、不参与手势竞技场，
+    // 因此不会影响 InteractiveViewer 的缩放 / 平移
+    return Listener(
+      onPointerDown: _onPointerDown,
+      onPointerMove: _onPointerMove,
+      onPointerUp: _onPointerDone,
+      onPointerCancel: _onPointerDone,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+        onDoubleTap: _handleDoubleTap,
+        child: InteractiveViewer(
+          transformationController: _tc,
+          // 缩到刚好铺满即停，不再往下缩，边界更符合相册直觉
+          minScale: 1,
+          maxScale: _maxScale,
+          clipBehavior: Clip.hardEdge,
+          child: Center(
+            child: Image.network(
+              widget.url,
+              fit: BoxFit.contain,
+              // 解码完成后再淡入，而不是「啪」一下整张出现：
+              // 硬切会让第一帧看着像闪了一下
+              frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+                if (wasSynchronouslyLoaded) return child;
+                return AnimatedOpacity(
+                  opacity: frame == null ? 0 : 1,
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOut,
+                  child: child,
+                );
+              },
+              // 直链失效（服务端返回空 body）时 Flutter 会抛 "empty file"，
+              // 这里交给父级换一条新直链重试
+              errorBuilder: (_, __, ___) {
+                widget.onLoadFailed?.call();
+                return Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      widget.retriedAlready
+                          ? '这张图在服务器上只有 0 字节，不是显示问题；\n多半是之前空文件上传留下的，重新上传一次即可'
+                          : '图片加载失败，正在重试…',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppColors.ink3, fontSize: 13),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
         ),
       ),
     );

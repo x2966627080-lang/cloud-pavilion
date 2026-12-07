@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'ImageDiskCache.dart';
+
 /// 本地缓存清理（图片 / 音频 / 临时下载文件等可再生缓存）
 ///
 /// 只操作 cache 目录与下载临时目录，不触碰用户资产
@@ -11,10 +13,13 @@ import 'package:path_provider/path_provider.dart';
 class AppCache {
   AppCache._();
 
-  /// 自动淘汰阈值：缓存超过 300MB 时清理最旧文件。
-  /// 音频已改为纯流式（不整曲落盘），剩余大头是缩略图/封面等图片缓存，
-  /// 300MB 足够日常使用且不会让本地占用失控。
-  static const int evictLimitBytes = 300 * 1024 * 1024;
+  /// 自动淘汰阈值：缓存超过 **5GB** 时清理最旧文件，回落到 **4GB**。
+  /// 图片缓存（缩略图/封面）由 [ImageDiskCache] 单独按字节 LRU 管理，
+  /// 这里只管下载中转等其它可再生文件，两者口径一致。
+  static const int evictLimitBytes = 5 * 1024 * 1024 * 1024;
+
+  /// 触顶后回收到的目标大小
+  static const int evictTargetBytes = 4 * 1024 * 1024 * 1024;
 
   /// 正在被写入的文件路径（进行中的下载）。
   ///
@@ -54,7 +59,12 @@ class AppCache {
   static Stream<File> _walkFiles(Directory dir) async* {
     if (!await dir.exists()) return;
     await for (final e in dir.list(recursive: true, followLinks: false)) {
-      if (e is File && !e.path.endsWith('.preload') && !_isActive(e)) yield e;
+      if (e is File &&
+          !e.path.endsWith('.preload') &&
+          !e.path.endsWith('.part') &&
+          !_isActive(e)) {
+        yield e;
+      }
     }
   }
 
@@ -82,16 +92,22 @@ class AppCache {
         } catch (_) {}
       }
     }
-    // 清掉 flutter_cache_manager 的索引（图片/封面缓存元数据）
+    // 图片缓存目录也在缓存盘上，一并清掉（含 flutter_cache_manager 遗留索引）
+    try {
+      freed += await ImageDiskCache.clear();
+    } catch (_) {}
     try {
       await DefaultCacheManager().emptyCache();
     } catch (_) {}
     return freed;
   }
 
-  /// 缓存超阈值时按最后修改时间淘汰最旧文件，直到低于阈值（应用启动时调用）
-  static Future<void> evictIfOverflow(
-      {int limitBytes = evictLimitBytes}) async {
+  /// 缓存超阈值时按最后修改时间淘汰最旧文件，直到回落到目标大小
+  /// （默认 5GB 触发、删到 4GB；应用启动 / 音频播放结束时调用）
+  static Future<void> evictIfOverflow({
+    int limitBytes = evictLimitBytes,
+    int targetBytes = evictTargetBytes,
+  }) async {
     final files = <File>[];
     for (final dir in await _cacheDirs()) {
       await for (final f in _walkFiles(dir)) {
@@ -105,18 +121,15 @@ class AppCache {
       } catch (_) {}
     }
     if (total <= limitBytes) return;
-    // 最旧优先删除
+    // 最旧优先删除，删到「目标大小」（不是刚好低于阈值），避免频繁触发
     files.sort((a, b) => a.statSync().modified.compareTo(b.statSync().modified));
     var freed = 0;
     for (final f in files) {
+      if (total - freed <= targetBytes) break;
       try {
         freed += f.lengthSync();
         await f.delete();
       } catch (_) {}
-      if (total - freed <= limitBytes) break;
     }
-    try {
-      await DefaultCacheManager().emptyCache();
-    } catch (_) {}
   }
 }

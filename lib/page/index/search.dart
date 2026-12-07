@@ -262,13 +262,11 @@ class _SearchPageState extends State<SearchPage> {
             }
             Navigator.push(
               context,
-              MaterialPageRoute(
-                builder: (_) => PreviewPage(
-                  fileUri: obj.path,
-                  fileName: obj.name,
-                  siblings: _results,
-                  initialIndex: index,
-                ),
+              PreviewPage.route(
+                fileUri: obj.path,
+                fileName: obj.name,
+                siblings: _results,
+                initialIndex: index,
               ),
             );
           },

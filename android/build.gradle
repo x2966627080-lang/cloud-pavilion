@@ -4,20 +4,33 @@ allprojects {
         mavenCentral()
     }
 
-    // 固定 androidx 依赖版本，兼容当前 AGP 8.7.0
-    configurations.all {
-        resolutionStrategy {
-            force 'androidx.core:core:1.13.1'
-            force 'androidx.core:core-ktx:1.13.1'
-            force 'androidx.browser:browser:1.8.0'
-        }
-    }
+    // 原来这里把 androidx.core 强锁到 1.13.1（配合老版 AGP 8.7）。
+    // 现在 androidx.activity 1.13 / navigationevent 起步就要求更高的 core，
+    // 强锁会把它压回去，编译 MainActivity 时会找不到 PictureInPictureProvider
+    // 这类父类型 —— 所以改成由各库自行解析版本，不再强制降级。
 }
 
 rootProject.buildDir = '../build'
 subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"
 }
+
+// flutter_plugin_android_lifecycle 2.0.35 要求消费方 compileSdk >= 36，而
+// file_picker / image_picker_android / local_auth_android 自带的是 34，
+// 不抬会在 checkReleaseAarMetadata 处失败；只抬这三个（全量抬会让
+// package_info_plus 在 SDK 36 的 @Nullable 注解下报 Kotlin 空安全错误）。
+// 必须在 evaluationDependsOn(':app') 之前注册。
+subprojects { subproject ->
+    afterEvaluate {
+        if (subproject.name in ['file_picker', 'image_picker_android', 'local_auth_android',
+                'photo_manager']
+                && subproject.plugins.hasPlugin('com.android.library')
+                && subproject.hasProperty('android')) {
+            subproject.android.compileSdkVersion(36)
+        }
+    }
+}
+
 subprojects {
     project.evaluationDependsOn(':app')
 }

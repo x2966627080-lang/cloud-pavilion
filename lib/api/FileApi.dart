@@ -121,10 +121,18 @@ class FileApi {
   }
 
   /// 写入一条直链缓存并异步落盘（失败不影响主流程）
+  /// 丢弃某个文件的直链缓存（直链失效 / 文件被覆盖后重新取）
+  static Future<void> invalidateUrlCache(String uri,
+      {bool download = true}) async {
+    await _loadUrlCache();
+    final key = '${await _sitePrefix()}|$uri|$download';
+    _urlCache.remove(key);
+    _urlCacheExpiryAt.remove(key);
+  }
+
   static void _saveUrlCache(String key, String url, int expiresAtMs) {
     _urlCache[key] = url;
-    _urlCacheExpiryAt[key] = expiresAtMs;
-    _urlCacheWriteChain = _urlCacheWriteChain.then((_) async {
+    _urlCacheExpiryAt[key] = expiresAtMs;    _urlCacheWriteChain = _urlCacheWriteChain.then((_) async {
       try {
         final now = DateTime.now().millisecondsSinceEpoch;
         final map = <String, dynamic>{};
@@ -325,16 +333,23 @@ class FileApi {
   static Future<String> getDownloadUrl(String uri,
       {bool download = true}) async {
     // 直链带有效期（默认 1 小时）：有效期内复用同一 URL，保证
-    // just_audio 缓存 key（sha256(url)）稳定，避免 app 重启 / 直链过期后整曲重下
-    await _loadUrlCache();
+    // just_audio 缓存 key（sha256(url)）稳定，避免 app 重启 / 直链过期后整曲重下。
+    //
+    // 预览（download=false）不复用缓存：直链里的短 ID 绑的是「当时的文件实体」，
+    // 同名文件被重新上传 / 覆盖后，旧直链仍然签名有效，但服务端会返回 200 + 0 字节
+    // （Flutter 侧报 NetworkImage is an empty file）。预览每次现取最稳。
     final key = '${await _sitePrefix()}|$uri|$download';
-    final cached = _readUrlCache(key);
-    if (cached != null) return cached;
+    if (download) {
+      await _loadUrlCache();
+      final cached = _readUrlCache(key);
+      if (cached != null) return cached;
+    }
 
     var result = await DioUtil().request('/api/v4/file/url',
         method: DioMethod.post, data: {'uris': [uri], 'download': download});
     final urls = result['data']['urls'] as List;
     final url = urls.first['url'] as String;
+    if (!download) return url;
 
     // 过期时间：优先取接口返回的 expires（RFC3339），缺失时按默认 1 小时兜底；
     // 预留安全余量（TTL 的 10%，10s~60s），避免在直链失效边缘复用旧 URL

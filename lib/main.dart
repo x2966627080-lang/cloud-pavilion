@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:cloudpavilion/config/AppBackground.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
+import 'package:cloudpavilion/config/Personalization.dart';
 import 'package:cloudpavilion/config/ThemeController.dart';
 import 'package:cloudpavilion/page/index/bottomBar.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
 import 'package:cloudpavilion/util/DioUtil.dart';
 import 'package:cloudpavilion/util/ReveAudioHandler.dart';
 import 'package:cloudpavilion/util/SpUtils.dart';
+import 'package:cloudpavilion/util/CategoryFilter.dart';
+import 'package:cloudpavilion/util/ShareIntake.dart';
 import 'package:cloudpavilion/util/TokenAutoRefresh.dart';
 import 'package:cloudpavilion/util/UploadManager.dart';
 import 'package:cloudpavilion/util/WorkflowTaskManager.dart';
@@ -27,6 +31,11 @@ void main() {
 
 /// 异步启动流程：初始化各插件/本地状态后返回要 runApp 的根 Widget。
 Future<Widget> bootstrap() async {
+  // 个性化配色（主背景 / 顶栏 / 底栏 / 主题色）要在首帧前就位，
+  // 否则启动瞬间会先闪一下默认配色
+  await Personalization.load();
+  // 皮肤图提前烘好：首帧就有图，不会出现「先空一下再闪出来」
+  await Personalization.prepareSkins();
   // 音频后台播放：注册系统媒体通知栏（Android 前台服务 / iOS 后台音频），
   // 通知栏按钮由 ReveAudioHandler 自定义（仅上一曲/播放暂停/下一曲）
   ReveAudioHandler.instance = (await AudioService.init(
@@ -47,6 +56,10 @@ Future<Widget> bootstrap() async {
   // 恢复本地持久化的上传 / 下载任务记录
   DownloadManager.instance.restore();
   UploadManager.instance.restore();
+  // 接住「从相册 / 文件管理器分享到云阁」进来的文件（冷启动的积压也在这里取）
+  ShareIntake.instance.init();
+  // 预热「分类里不显示」清单，分类页首帧就能过滤掉用户隐藏的杂图
+  CategoryFilter.instance.ensureLoaded();
   // 恢复服务器端后台任务跟踪（压缩 / 解压，App 重启后继续提示结果）
   WorkflowTaskManager.instance.restore();
   // 已登录时启动 token 定时自动刷新，保证会话长效在线
@@ -115,36 +128,45 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     final smartBuilder = FlutterSmartDialog.init(
       toastBuilder: (String msg) => CustomToast(msg),
     );
-    return MaterialApp(
-      title: '云阁',
-      theme: AppTheme.light,
-      darkTheme: AppTheme.dark,
-      themeMode: _mode,
-      initialRoute: widget.isLogin ? "/" : "/home",
-      routes: {
-        // 根路由走登录态守卫：未登录时强制显示登录页
-        "/": (context) => const AuthGate(),
-        "/login": (context) => Login(),
-        "/home": (context) => Login(),
-        "/users": (context) => Users(),
-      },
-      navigatorObservers: [FlutterSmartDialog.observer],
-      // 同步深浅色标志到静态调色板
-      builder: (context, child) {
-        AppColors.dark = Theme.of(context).brightness == Brightness.dark;
-        // 状态栏透明化，随深浅主题切换图标亮度（移除系统默认黑色遮罩）
-        final overlay = SystemUiOverlayStyle(
-          statusBarColor: Colors.transparent,
-          statusBarIconBrightness:
-              AppColors.dark ? Brightness.light : Brightness.dark,
-          statusBarBrightness:
-              AppColors.dark ? Brightness.dark : Brightness.light,
-        );
-        return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: overlay,
-          child: smartBuilder(context, child),
-        );
-      },
+    // 个性化配色变化时重建 MaterialApp：ThemeData 换成新实例，
+    // 所有订阅 Theme 的页面（各页 build 里的 Theme.of）跟着刷新
+    return ValueListenableBuilder<int>(
+      valueListenable: Personalization.revision,
+      builder: (context, _, __) => MaterialApp(
+        title: '云阁',
+        theme: AppTheme.light,
+        darkTheme: AppTheme.dark,
+        themeMode: _mode,
+        initialRoute: widget.isLogin ? "/" : "/home",
+        routes: {
+          // 根路由走登录态守卫：未登录时强制显示登录页
+          "/": (context) => const AuthGate(),
+          "/login": (context) => Login(),
+          "/home": (context) => Login(),
+          "/users": (context) => Users(),
+        },
+        navigatorObservers: [FlutterSmartDialog.observer],
+        // 同步深浅色标志到静态调色板
+        builder: (context, child) {
+          AppColors.dark = Theme.of(context).brightness == Brightness.dark;
+          // 状态栏透明化，图标亮度跟着「顶栏」的实际明暗走：
+          // 顶栏被个性化改成深色 / 半透明时也要换对图标颜色
+          final headerDark = AppColors.headerIsDark;
+          final overlay = SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness:
+                headerDark ? Brightness.light : Brightness.dark,
+            statusBarBrightness:
+                headerDark ? Brightness.dark : Brightness.light,
+          );
+          return AppBackground(
+            child: AnnotatedRegion<SystemUiOverlayStyle>(
+              value: overlay,
+              child: smartBuilder(context, child),
+            ),
+          );
+        },
+      ),
     );
   }
 }

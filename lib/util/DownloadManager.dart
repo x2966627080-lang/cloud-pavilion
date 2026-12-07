@@ -9,6 +9,7 @@ import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:path_provider/path_provider.dart';
 import 'ErrorText.dart';
 import 'AppCache.dart';
+import 'LocalFileActions.dart';
 import 'SpUtils.dart';
 import 'DownloadForegroundService.dart';
 
@@ -273,6 +274,38 @@ class DownloadManager extends ChangeNotifier {
       } catch (_) {}
     }
     _notifyImmediate();
+  }
+
+  /// 删除已下载到本地的文件，并移除任务记录。
+  ///
+  /// 与 [remove] 的区别：这里连用户资产（文件本体）一起删，属于「删除本地文件」
+  /// 这个明确动作；云端文件不受影响，需要时可以重新下载。
+  Future<void> deleteWithFile(DownloadTaskModel task) async {
+    if (task.savePath.isNotEmpty) {
+      try {
+        final f = File(resolveLocalPath(task.savePath));
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {
+        // 文件被其它 App 占用 / 已被移动：记录照样移除，不阻断流程
+      }
+    }
+    await remove(task);
+  }
+
+  /// 用系统「打开方式」打开已下载好的文件
+  ///
+  /// 交给原生侧换取 content:// Uri 再拉起 chooser，由用户自己挑 App 打开；
+  /// 文件已被移动 / 目标类型没有可处理的应用时给出提示。
+  Future<void> openWith(DownloadTaskModel task) async {    try {
+      await _downloadsChannel.invokeMethod<bool>('openFile', {
+        'path': resolveLocalPath(task.savePath),
+        'fileName': task.name,
+      });
+    } on PlatformException catch (e) {
+      SmartDialog.showToast(e.message ?? '打开失败');
+    } catch (e) {
+      SmartDialog.showToast('打开失败：$e');
+    }
   }
 
   /// 继续（失败 / 已暂停的任务）

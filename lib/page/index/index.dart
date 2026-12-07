@@ -6,11 +6,13 @@ import 'package:flutter/services.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/WorkflowApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
+import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/model/FileListPage.dart';
 import 'package:cloudpavilion/page/index/FileSelectionMixin.dart';
+import 'package:cloudpavilion/page/index/localMedia.dart';
 import 'package:cloudpavilion/page/index/trash.dart';
 import 'package:cloudpavilion/page/index/search.dart';
 import 'package:cloudpavilion/page/preview/AudioPlayerPage.dart';
@@ -18,9 +20,13 @@ import 'package:cloudpavilion/page/preview/PreviewPage.dart';
 import 'package:cloudpavilion/page/tools/FolderPicker.dart';
 import 'package:cloudpavilion/page/tools/OfflineDownloadPage.dart';
 import '../../util/AudioPlayerService.dart';
+import '../../util/AppBack.dart';
+import '../../util/CategoryFilter.dart';
+import '../../util/AppRoute.dart';
 import '../../util/DownloadManager.dart';
 import '../../util/ErrorText.dart';
 import '../../util/SpUtils.dart';
+import '../../util/ShareIntake.dart';
 import '../../util/UploadManager.dart';
 import '../../util/WorkflowTaskManager.dart';
 
@@ -93,12 +99,98 @@ class _IndexState extends State<Index>
     onFolderDownload = _downloadFolder;
     getRootFileList();
     _loadGridView();
+    // 全局返回键：多选先退出多选，子目录直接回到「全部文件」根目录
+    AppBack.registerTab(0, _handleBack);
+    AppBack.goStorageRoot.addListener(_onBackToRoot);
     // 上传任务结束（完成/失败/取消）时刷新当前目录列表。
     // 监听 listChanged 而非 UploadManager 本身：后者在进度回调中每 250ms
     // 通知一次，直接监听会让上传期间持续重新拉取整个目录。
     UploadManager.instance.listChanged.addListener(_onUploadChanged);
     // 服务器端压缩/解压任务完成时刷新当前目录列表
     WorkflowTaskManager.instance.addListener(_onWorkflowTaskChanged);
+    // 「从相册分享到云阁」进来的文件：等首页挂载 + 已登录后再处理
+    ShareIntake.instance.pending.addListener(_onSharePending);
+    ShareIntake.instance.failedCount.addListener(_onSharePending);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onSharePending());
+  }
+
+  /// 系统返回键 / 侧滑返回（当前页能处理的部分）
+  ///
+  /// 规则：**逐级回退**。子文件夹 → 上一级文件夹 → … → 全部文件根目录；
+  /// 到根目录后返回交给 Bottom 的「再按一次退出」，不再一次跳到根。
+  bool _handleBack() {
+    if (selectionMode) {
+      setSelectionMode(false);
+      return true;
+    }
+    if (_folderStack.isNotEmpty) {
+      _jumpToLevel(_folderStack.length - 1);
+      return true;
+    }
+    return false;
+  }
+
+  /// 切回存储 Tab 时把目录拉回根目录
+  void _onBackToRoot() {
+    if (!mounted) return;
+    if (selectionMode) setSelectionMode(false);
+    if (_folderStack.isNotEmpty) _jumpToLevel(0);
+  }
+
+  /// 处理系统分享进来的文件：确认后上传到当前目录
+  bool _shareBusy = false;
+  bool _shareHinted = false;
+  Future<void> _onSharePending() async {
+    if (_shareBusy || !mounted) return;
+    final files = ShareIntake.instance.pending.value;
+    final failed = ShareIntake.instance.failedCount.value;
+    if (files.isEmpty && failed == 0) return;
+    final menu = await SpUtils.getString('currentMenu');
+    if (menu.isEmpty) {
+      // 还没进目录：给出明确提示，否则用户会以为「分享过来什么都没发生」
+      if (files.isNotEmpty && !_shareHinted) {
+        _shareHinted = true;
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(appSnack(
+              '已收到 ${files.length} 个分享文件，进入任意文件夹后即可上传'));
+        }
+      }
+      return;
+    }
+    _shareBusy = true;
+    try {
+      if (files.isEmpty) {
+        ShareIntake.instance.failedCount.value = 0;
+        ScaffoldMessenger.of(context).showSnackBar(appSnack(
+            '有 $failed 个文件读不到内容，可能是云相册里还没下载到本机'));
+        return;
+      }
+      final names = files.take(3).map((f) => f.name).join('、');
+      final more = files.length > 3 ? ' 等 ${files.length} 个文件' : '';
+      final warn = failed > 0 ? '\n（另有 $failed 个文件读不到，已跳过）' : '';
+      final ok = await showAppConfirm(
+        context: context,
+        title: '收到分享',
+        content: '「$names」$more$warn\n上传到当前目录？',
+      );
+      ShareIntake.instance.clear();
+      ShareIntake.instance.failedCount.value = 0;
+      if (!ok || !mounted) return;
+      for (final f in files) {
+        UploadManager.instance.startUpload(
+          name: f.name,
+          uri: '$menu/${Uri.encodeComponent(f.name)}',
+          sourcePath: f.path,
+          size: f.size,
+        );
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+          appSnack('已添加 ${files.length} 个上传任务，可在「传输」页查看进度'));
+    } finally {
+      _shareBusy = false;
+      // 注意：这里不能清分享中转文件 —— 上传是异步的，删早了就会传成 0 字节。
+      // 原生侧只在应用启动时清理 24 小时前的文件。
+    }
   }
 
   /// 恢复全局视图模式（列表 / 网格 / 画廊）
@@ -116,8 +208,12 @@ class _IndexState extends State<Index>
 
   @override
   void dispose() {
+    AppBack.unregisterTab(0);
+    AppBack.goStorageRoot.removeListener(_onBackToRoot);
     UploadManager.instance.listChanged.removeListener(_onUploadChanged);
     WorkflowTaskManager.instance.removeListener(_onWorkflowTaskChanged);
+    ShareIntake.instance.pending.removeListener(_onSharePending);
+    ShareIntake.instance.failedCount.removeListener(_onSharePending);
     super.dispose();
   }
 
@@ -136,25 +232,15 @@ class _IndexState extends State<Index>
     super.build(context);
     // 订阅主题：深浅色切换时重建页面与文件图标配色
     Theme.of(context);
-    return PopScope(
-      canPop: !selectionMode && _folderStack.isEmpty,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (selectionMode) {
-          // 多选模式下返回键优先退出多选
-          setSelectionMode(false);
-        } else if (_folderStack.isNotEmpty) {
-          // 子目录内按系统返回键 → 返回上级
-          _goUp();
-        }
-      },
-      child: Scaffold(
+    return Scaffold(
       backgroundColor: AppColors.bg,
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: pagePad),
-            child: _buildHeader(),
+          HeaderBand(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: pagePad),
+              child: _buildHeader(),
+            ),
           ),
           Expanded(
             child: RefreshIndicator(
@@ -289,7 +375,6 @@ class _IndexState extends State<Index>
               child: const Icon(Icons.add, size: 26),
             ),
       bottomNavigationBar: selectionMode ? buildActionBar() : null,
-      ),
     );
   }
 
@@ -368,10 +453,7 @@ class _IndexState extends State<Index>
               _headerAction(
                 IconTile(
                   icon: Icons.search,
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const SearchPage()),
-                  ),
+                  onTap: () => _openPage(const SearchPage()),
                 ),
               ),
               // 视图切换：三态循环（列表→网格→画廊）
@@ -385,10 +467,7 @@ class _IndexState extends State<Index>
               _headerAction(
                 IconTile(
                   icon: Icons.delete_outline,
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const TrashPage()),
-                  ),
+                  onTap: () => _openPage(const TrashPage()),
                 ),
               ),
             ],
@@ -399,6 +478,17 @@ class _IndexState extends State<Index>
         ],
       ),
     );
+  }
+
+  /// 打开二级页面；关闭后回到打开它的位置（不再强行跳根目录）
+  Future<void> _openPage(Widget page) async {
+    await Navigator.push(
+      context,
+      AppRoute(builder: (_) => AppPageSurface(child: page)),
+    );
+    if (!mounted) return;
+    // 二级页里可能删/移动过文件，回来刷新一下当前目录
+    _refresh();
   }
 
   /// 头部操作项（与 PageHeader 一致的行间距）
@@ -941,15 +1031,13 @@ class _IndexState extends State<Index>
 
   /// 打开文件预览（传入同目录列表以支持左右滑动切换；删除后返回刷新）
   Future<void> _openPreview(FileItemModel obj) async {
-    final refreshed = await Navigator.push<bool>(
+    final refreshed = await Navigator.push<bool?>(
       context,
-      MaterialPageRoute(
-        builder: (_) => PreviewPage(
-          fileUri: obj.path,
-          fileName: obj.name,
-          siblings: currentList,
-          initialIndex: currentList.indexOf(obj),
-        ),
+      PreviewPage.route(
+        fileUri: obj.path,
+        fileName: obj.name,
+        siblings: currentList,
+        initialIndex: currentList.indexOf(obj),
       ),
     );
     if (refreshed == true && mounted) _refresh();
@@ -960,6 +1048,12 @@ class _IndexState extends State<Index>
     final items = selected.toList();
     exitSelection();
     await onCompress(items);
+  }
+
+  /// 当前选中的条目是否**全部**已被排除在分类之外
+  bool get _allSelectedHidden {
+    if (selected.isEmpty) return false;
+    return selected.every((e) => CategoryFilter.instance.isHiddenUri(e.path));
   }
 
   /// 低频操作弹窗：压缩 / 解压
@@ -1000,16 +1094,6 @@ class _IndexState extends State<Index>
                 },
               ),
               _QuickAction(
-                icon: Icons.drive_file_move_outline,
-                color: FileType.IMAGE.fg,
-                bg: FileType.IMAGE.bg,
-                label: '移动 / 复制',
-                onTap: () {
-                  Navigator.pop(ctx);
-                  batchMove(selected.toList());
-                },
-              ),
-              _QuickAction(
                 icon: Icons.archive_outlined,
                 color: FileType.DOC.fg,
                 bg: FileType.DOC.bg,
@@ -1047,6 +1131,46 @@ class _IndexState extends State<Index>
                   showFileDetailSheet(context, obj.path, obj.name);
                 },
               ),
+              // 分类里不显示：只影响「分类」页的列表，存储页照常可见
+              _QuickAction(
+                icon: _allSelectedHidden
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+                color: AppColors.ink2,
+                bg: AppColors.primarySoft,
+                label: _allSelectedHidden ? '在分类中显示回来' : '不在分类里显示',
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  final uris = selected.map((e) => e.path).toList();
+                  final wasHidden = _allSelectedHidden;
+                  if (wasHidden) {
+                    await CategoryFilter.instance.show(uris);
+                  } else {
+                    await CategoryFilter.instance.hide(uris);
+                  }
+                  if (!mounted) return;
+                  exitSelection();
+                  ScaffoldMessenger.of(context).showSnackBar(appSnack(wasHidden
+                      ? '已在分类中恢复 ${uris.length} 项'
+                      : '已把 ${uris.length} 项从分类里隐藏'));
+                },
+              ),
+              if (CategoryFilter.instance.hasAny)
+                _QuickAction(
+                  icon: Icons.restore,
+                  color: AppColors.warning,
+                  bg: AppColors.primarySoft,
+                  label:
+                      '清空隐藏清单（${CategoryFilter.instance.hidden.length}）',
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final n = CategoryFilter.instance.hidden.length;
+                    await CategoryFilter.instance.clear();
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(appSnack('已恢复全部 $n 项'));
+                  },
+                ),
             ],
           ),
         ),
@@ -1210,22 +1334,42 @@ class _IndexState extends State<Index>
   }
 
   /// 上传文件（后台静默，任务进入「传输」页，不阻塞操作）
+  /// 先选来源：本机媒体（相册 / 视频 / 音频，直接看缩略图挑）或文件管理
   void onUpload() async {
-    final picked = await FilePicker.platform
-        .pickFiles(allowMultiple: true, withData: false);
-    if (picked == null || picked.files.isEmpty) return;
     final menu = await SpUtils.getString('currentMenu');
     if (menu.isEmpty) return;
+    final source = await _askUploadSource();
+    if (source == null) return;
+
+    final picked = <({String name, String path, int size})>[];
+    if (source == 'media') {
+      final res = await Navigator.push<List<LocalMediaPick>>(
+        context,
+        MaterialPageRoute(builder: (_) => const LocalMediaPage()),
+      );
+      if (res == null || res.isEmpty) return;
+      for (final f in res) {
+        picked.add((name: f.name, path: f.path, size: f.size));
+      }
+    } else {
+      final res = await FilePicker.platform
+          .pickFiles(allowMultiple: true, withData: false);
+      if (res == null || res.files.isEmpty) return;
+      for (final f in res.files) {
+        final path = f.path;
+        if (path == null) continue;
+        picked.add((name: f.name, path: path, size: f.size));
+      }
+    }
+    if (picked.isEmpty || !mounted) return;
 
     var added = 0;
-    for (final f in picked.files) {
-      final path = f.path;
-      if (path == null) continue;
+    for (final f in picked) {
       final uri = '$menu/${Uri.encodeComponent(f.name)}';
       UploadManager.instance.startUpload(
         name: f.name,
         uri: uri,
-        sourcePath: path,
+        sourcePath: f.path,
         size: f.size,
       );
       added++;
@@ -1233,6 +1377,54 @@ class _IndexState extends State<Index>
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(appSnack('已添加 $added 个上传任务，可在「传输」页查看进度'));
+  }
+
+  /// 选择上传来源：本机媒体 / 文件管理
+  Future<String?> _askUploadSource() {
+    return showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(pagePad, 10, pagePad, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 4),
+              const SheetHandle(),
+              const SizedBox(height: 14),
+              Text('上传到当前目录',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.ink3)),
+              const SizedBox(height: 10),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading:
+                    Icon(Icons.photo_library_outlined, color: AppColors.primary),
+                title: const Text('本机媒体（照片 / 视频 / 音频）'),
+                subtitle: const Text('按缩略图挑选，无需在文件夹里翻',
+                    style: TextStyle(fontSize: 11.5)),
+                onTap: () => Navigator.pop(ctx, 'media'),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.folder_open_outlined, color: AppColors.ink2),
+                title: const Text('文件管理'),
+                subtitle: const Text('选任意文件 / 文档',
+                    style: TextStyle(fontSize: 11.5)),
+                onTap: () => Navigator.pop(ctx, 'files'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   /// 新建文件（创建空文本文件）

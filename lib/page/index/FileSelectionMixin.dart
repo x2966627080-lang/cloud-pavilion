@@ -1,3 +1,4 @@
+import 'package:cloudpavilion/util/CategoryFilter.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
@@ -89,6 +90,15 @@ mixin FileSelectionMixin<T extends StatefulWidget> on State<T> {
               ),
               Expanded(
                 child: ActionItem(
+                  icon: Icons.drive_file_move_outline,
+                  label: '移动',
+                  onTap: selected.isEmpty
+                      ? null
+                      : () => batchMove(selected.toList()),
+                ),
+              ),
+              Expanded(
+                child: ActionItem(
                   icon: Icons.share,
                   label: '分享',
                   onTap: selected.isEmpty
@@ -118,6 +128,12 @@ mixin FileSelectionMixin<T extends StatefulWidget> on State<T> {
         ),
       ),
     );
+  }
+
+  /// 当前选中的条目是否**全部**已被排除在分类之外
+  bool get _allSelectedHidden {
+    if (selected.isEmpty) return false;
+    return selected.every((e) => CategoryFilter.instance.isHiddenUri(e.path));
   }
 
   /// 低频操作弹窗：重命名 / 移动复制（使用方可覆盖以扩展更多操作）
@@ -156,15 +172,6 @@ mixin FileSelectionMixin<T extends StatefulWidget> on State<T> {
                 },
               ),
               ListTile(
-                leading: Icon(Icons.drive_file_move_outline,
-                    color: FileType.IMAGE.fg),
-                title: const Text('移动 / 复制'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  batchMove(selected.toList());
-                },
-              ),
-              ListTile(
                 leading:
                     Icon(Icons.info_outline, color: AppColors.info),
                 title: const Text('详情'),
@@ -180,6 +187,53 @@ mixin FileSelectionMixin<T extends StatefulWidget> on State<T> {
                   showFileDetailSheet(context, obj.path, obj.name);
                 },
               ),
+              // 分类里不显示：只影响「分类」页的列表面，存储页照常可见
+              ListTile(
+                leading: Icon(
+                    _allSelectedHidden
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                    color: AppColors.ink2),
+                title: Text(_allSelectedHidden ? '在分类中显示回来' : '不在分类里显示'),
+                subtitle: const Text('图片/视频/文档等分类里不再出现，存储页不受影响',
+                    style: TextStyle(fontSize: 11.5)),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  final uris = selected.map((e) => e.path).toList();
+                  final wasHidden = _allSelectedHidden;
+                  if (wasHidden) {
+                    await CategoryFilter.instance.show(uris);
+                  } else {
+                    await CategoryFilter.instance.hide(uris);
+                  }
+                  if (!mounted) return;
+                  exitSelection();
+                  afterAction();
+                  ScaffoldMessenger.of(context).showSnackBar(appSnack(
+                      wasHidden
+                          ? '已在分类中恢复 ${uris.length} 项'
+                          : '已把 ${uris.length} 项从分类里隐藏'));
+                },
+              ),
+              // 隐藏清单的管理入口（有隐藏项时才出现）
+              if (CategoryFilter.instance.hasAny)
+                ListTile(
+                  leading:
+                      Icon(Icons.restore, color: AppColors.warning),
+                  title: const Text('清空隐藏清单'),
+                  subtitle: Text(
+                      '当前隐藏了 ${CategoryFilter.instance.hidden.length} 项，点击全部恢复',
+                      style: const TextStyle(fontSize: 11.5)),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final n = CategoryFilter.instance.hidden.length;
+                    await CategoryFilter.instance.clear();
+                    if (!mounted) return;
+                    afterAction();
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(appSnack('已恢复全部 $n 项'));
+                  },
+                ),
             ],
           ),
         ),

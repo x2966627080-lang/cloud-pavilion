@@ -123,7 +123,8 @@ class _SecurityPageState extends State<SecurityPage> {
       backgroundColor: AppColors.bg,
       body: Column(
         children: [
-          Padding(
+          HeaderBand(
+            // 顶栏底色（个性化里可单独设置）
             padding: const EdgeInsets.symmetric(horizontal: pagePad),
             child: PageHeader(
               title: '隐私和安全',

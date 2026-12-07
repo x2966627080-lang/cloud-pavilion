@@ -151,7 +151,8 @@ class _TrashPageState extends State<TrashPage> {
       backgroundColor: AppColors.bg,
       body: Column(
         children: [
-          Padding(
+          HeaderBand(
+            // 顶栏底色（个性化里可单独设置）
             padding: const EdgeInsets.symmetric(horizontal: pagePad),
             child: PageHeader(
               title: '回收站',

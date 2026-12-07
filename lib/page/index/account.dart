@@ -4,15 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/UserApi.dart';
+import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/config/ThemeController.dart';
 import 'package:cloudpavilion/config/SlideUpPageRoute.dart';
 import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/page/index/SecurityPage.dart';
+import 'package:cloudpavilion/page/index/PersonalizationPage.dart';
 import 'package:cloudpavilion/page/index/shares.dart';
 import 'package:cloudpavilion/page/login/users.dart';
 import 'package:cloudpavilion/util/AppCache.dart';
+import 'package:cloudpavilion/util/AppRoute.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
 import 'package:cloudpavilion/util/AuthState.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
@@ -125,21 +128,23 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
             SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: pagePad),
-                child: PageHeader(
-                  title: '我的',
-                  actions: [
-                    IconTile(
-                      icon: Icons.switch_account_outlined,
-                      onTap: () =>
-                          Navigator.push(context, SlideUpPageRoute(Users())),
-                    ),
-                    IconTile(
-                      icon: Icons.logout,
-                      onTap: _confirmLogout,
-                    ),
-                  ],
+              child: HeaderBand(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: pagePad),
+                  child: PageHeader(
+                    title: '我的',
+                    actions: [
+                      IconTile(
+                        icon: Icons.switch_account_outlined,
+                        onTap: () => Navigator.push(
+                            context, SlideUpPageRoute(Users())),
+                      ),
+                      IconTile(
+                        icon: Icons.logout,
+                        onTap: _confirmLogout,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -312,10 +317,14 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
               iconColor: AppColors.primary,
               iconBg: AppColors.primarySoft,
               label: '隐私和安全',
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SecurityPage()),
-              ),
+              onTap: () => _openSettings(const SecurityPage()),
+            ),
+            SettingRow(
+              icon: Icons.palette_outlined,
+              iconColor: FileType.IMAGE.fg,
+              iconBg: FileType.IMAGE.bg,
+              label: '个性化',
+              onTap: () => _openSettings(const PersonalizationPage()),
             ),
             SettingRow(
               icon: Icons.tune,
@@ -329,10 +338,7 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
               iconColor: AppColors.primary,
               iconBg: AppColors.primarySoft,
               label: '我的分享',
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SharesPage()),
-              ),
+              onTap: () => _openSettings(const SharesPage()),
             ),
           ],
         ),
@@ -414,6 +420,19 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
           ],
         ),
       ],
+    );
+  }
+
+  /// 打开二级设置页。
+  ///
+  /// 页面底色在有自定义背景图时是透明的，转场期间会透出上一层造成「错位感」，
+  /// 所以用 AppPageSurface 让设置页自己铺一份背景、AppRoute 做纯位移转场。
+  /// 返回时**回到「用户」页**（上一级），不再强行跳去存储根目录——
+  /// 那样会让人以为「退错了地方」。
+  Future<void> _openSettings(Widget page) async {
+    await Navigator.push(
+      context,
+      AppRoute(builder: (_) => AppPageSurface(child: page)),
     );
   }
 

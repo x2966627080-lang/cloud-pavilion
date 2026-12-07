@@ -15,6 +15,15 @@
     <!-- 后台上传前台服务（dataSync）+ Android 13+ 通知权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- 应用内浏览本机相册 / 视频（Android 13+ 细分权限，12 及以下用读存储） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+    <uses-permission
+            android:name="android.permission.READ_MEDIA_AUDIO"/>
+    <uses-permission
+            android:name="android.permission.READ_EXTERNAL_STORAGE"
+            android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
     <application
             android:label="@string/app_name"
             android:name="${applicationName}"
@@ -43,6 +52,9 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- 分享入口暂时撤下：在小米相册里点「发送到云阁」会出现闪退回相册，
+                 与 Flutter 主 Activity 被外部拉起时的生命周期有关，等换成独立中转
+                 Activity 的方案再启用，避免面板里挂一个点了没反应的入口。 -->
         </activity>
         <!-- 音频后台播放：前台服务 + 媒体按钮接收器（just_audio_background） -->
         <service android:name="com.ryanheise.audioservice.AudioService"
@@ -75,5 +87,15 @@
         <meta-data
                 android:name="flutterEmbedding"
                 android:value="2"/>
+        <!-- 下载完成后「打开方式」用：把应用私有 / 公共目录文件以 content:// 交给其他 App -->
+        <provider
+                android:name="androidx.core.content.FileProvider"
+                android:authorities="${applicationId}.fileprovider"
+                android:exported="false"
+                android:grantUriPermissions="true">
+            <meta-data
+                    android:name="android.support.FILE_PROVIDER_PATHS"
+                    android:resource="@xml/file_paths"/>
+        </provider>
     </application>
 </manifest>
