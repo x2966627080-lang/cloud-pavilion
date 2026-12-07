@@ -30,9 +30,12 @@
   <img src="images/01-storage.jpg" width="23%" />
   <img src="images/02-files.jpg" width="23%" />
   <img src="images/03-album.jpg" width="23%" />
-  <img src="images/04-personalization.jpg" width="23%" />
+  <img src="images/06-transfer.jpg" width="23%" />
 </p>
 <p align="center">
+  <img src="images/07-preview.jpg" width="23%" />
+  <img src="images/08-player.jpg" width="23%" />
+  <img src="images/04-personalization.jpg" width="23%" />
   <img src="images/05-account.jpg" width="23%" />
 </p>
 
