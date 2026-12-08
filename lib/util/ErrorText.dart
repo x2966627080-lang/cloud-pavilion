@@ -23,9 +23,15 @@ String errorText(Object e, String fallback) {
         return _localizeServerMsg(body['msg'].toString());
       }
       if (body is String && body.isNotEmpty) {
-        return _localizeServerMsg(body);
+        // 503 / 502 这类网关错误返回的是一整页 HTML（nginx 默认页），
+        // 直接甩给用户就是一屏标签；统一换成简短的中文状态说明。
+        if (_looksLikeHtml(body) || (resp.statusCode ?? 0) >= 500) {
+          return httpStatusText(resp.statusCode);
+        }
+        return _localizeServerMsg(
+            body.length > 120 ? '${body.substring(0, 120)}…' : body);
       }
-      return '请求失败 (${resp.statusCode})';
+      return httpStatusText(resp.statusCode);
     }
     switch (e.type) {
       case DioExceptionType.connectionTimeout:
@@ -56,6 +62,42 @@ String errorText(Object e, String fallback) {
       .replaceFirst('Exception: ', '')
       .replaceFirst('DioException: ', ''));
   return msg.isEmpty ? fallback : msg;
+}
+
+/// 响应体是不是 HTML（nginx / 网关错误页、登录门户页等）
+bool _looksLikeHtml(String body) {
+  final t = body.trimLeft().toLowerCase();
+  return t.startsWith('<') || t.contains('<html') || t.contains('<body');
+}
+
+/// HTTP 状态码 → 面向用户的中文说明。
+///
+/// 5xx 基本都是服务端 / 反代的问题，提示「稍后再试」即可，不要暴露内部细节。
+String httpStatusText(int? code) {
+  switch (code) {
+    case 401:
+      return '登录已过期，请重新登录';
+    case 403:
+      return '没有权限（403）';
+    case 404:
+      return '资源不存在（404）';
+    case 408:
+      return '请求超时（408），请稍后再试';
+    case 413:
+      return '文件太大，服务器拒收（413）';
+    case 429:
+      return '请求太频繁（429），请稍后再试';
+    case 500:
+      return '服务器内部错误（500），请稍后再试';
+    case 502:
+    case 504:
+      return '服务器暂时没响应（$code），请稍后再试';
+    case 503:
+      return '服务器暂时不可用（503），请稍后再试';
+  }
+  if (code != null && code >= 500) return '服务器暂时不可用（$code），请稍后再试';
+  if (code == null) return '请求失败';
+  return '请求失败（$code）';
 }
 
 /// 将服务端返回的英文 / 原始错误映射为明确的中文提示。
