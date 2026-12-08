@@ -773,9 +773,11 @@ class _LocalMediaPageState extends State<LocalMediaPage>
 
   /// 删除选中的本机文件。
   ///
-  /// 全程静默：没有 App 内确认弹窗，也没有系统「要允许云阁删除这张照片吗」。
   /// 顺序固定为「先备份到云端回收站 → 再删手机相册」：
   /// 备份没成功的项一律不动本地文件，避免照片真的丢了。
+  ///
+  /// 默认静默：没有 App 内确认弹窗，也没有系统「要允许云阁删除这张照片吗」；
+  /// 但**超过 10 MB 的视频**要先连续确认两次，避免误触删掉难重传的大文件。
   Future<void> _deleteSelected() async {
     if (_selected.isEmpty || _deleting) return;
     setState(() => _deleting = true);
@@ -812,6 +814,37 @@ class _LocalMediaPageState extends State<LocalMediaPage>
       if (items.isEmpty) {
         SmartDialog.showToast('这些文件读不到，可能是云端 / 受保护的照片');
         return;
+      }
+
+      // 大视频（>10 MB）不走「静默一步删除」：这类文件重传一次很费流量和时间，
+      // 误删的代价比照片大得多，所以连着确认两次再动手。
+      const bigVideoBytes = 10 * 1024 * 1024;
+      final bigVideos = items
+          .where((it) =>
+              it.asset.type == AssetType.video && it.size > bigVideoBytes)
+          .toList();
+      if (bigVideos.isNotEmpty) {
+        final totalMb =
+            bigVideos.fold<int>(0, (sum, it) => sum + it.size) ~/ (1024 * 1024);
+        final others = items.length - bigVideos.length;
+        final first = await showAppConfirm(
+          context: context,
+          title: '删除大视频',
+          content: '选中的 ${bigVideos.length} 个视频超过 10 MB（共约 $totalMb MB），'
+              '删除后会同时移入云端回收站。'
+              '${others > 0 ? '同批另外 $others 项也会一起删除。' : ''}确定继续吗？',
+          confirmText: '继续',
+        );
+        if (!mounted || !first) return;
+        final second = await showAppConfirm(
+          context: context,
+          title: '再确认一次',
+          content: '删除后本机和云端都看不到这些视频了，'
+              '只能在云端回收站里恢复（保留 30 天）。确定删除？',
+          confirmText: '确定删除',
+          danger: true,
+        );
+        if (!mounted || !second) return;
       }
 
       // 没「所有文件访问权限」时系统每次都强弹确认，这里只引导一次
