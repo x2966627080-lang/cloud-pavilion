@@ -94,6 +94,8 @@ class L10n {
     '新名称': 'New name',
     '分享': 'Share',
     '分享失败': 'Share failed',
+    '发送': 'Send',
+    '发送失败': 'Failed to send',
     '打开失败': 'Open failed',
     '打开方式': 'Open with',
     '下载': 'Download',

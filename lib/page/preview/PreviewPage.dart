@@ -1,3 +1,4 @@
+import 'dart:io' show Directory, File, Platform;
 import 'dart:ui' show ImageFilter;
 
 import 'package:dio/dio.dart';
@@ -12,8 +13,10 @@ import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/page/tools/ShareSheet.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
+import 'package:cloudpavilion/util/LocalFileActions.dart';
 import 'package:cloudpavilion/util/SpUtils.dart';
 import 'package:cloudpavilion/util/unlockDelete.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 /// 文件在线预览页（图片 / 视频 / 文本；音频由 AudioPlayerPage 处理）
@@ -91,6 +94,9 @@ class _PreviewPageState extends State<PreviewPage> {
   bool _editing = false;
   bool _editLoading = false;
   bool _immersive = false;
+
+  /// 「发送到其它 App」正在准备文件（下载原图到缓存），防重复点击
+  bool _sendingFile = false;
 
   /// 当前图片是否处于放大状态。放大时禁用 PageView 横滑，
   /// 否则 PageView 的横滑识别器会抢走多指手势：
@@ -281,6 +287,65 @@ class _PreviewPageState extends State<PreviewPage> {
       ScaffoldMessenger.of(context)
           .showSnackBar(appSnack('创建分享失败：$e'));
     }
+  }
+
+  /// 把当前图片发送到别的 App（微信 / QQ / 百度网盘……）走系统分享面板。
+  ///
+  /// 预览用的 [Image.network] 只在内存里解码，磁盘上没有文件，所以先把原图
+  /// 下到缓存目录再交给系统；同一张图（URI + 大小一致）会复用缓存，
+  /// 反复发送不会重复下载。
+  Future<void> _sendCurrentToApp() async {
+    if (_sendingFile) return;
+    setState(() => _sendingFile = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      // 发送的是「当前这张」，下载期间用户可能已翻页，这里先记住
+      final item = _current;
+      final file = await _localCopyOf(item);
+      if (!mounted) return;
+      final err = await LocalFileActions.share(path: file.path, name: item.name);
+      if (!mounted) return;
+      if (err != null) {
+        messenger.showSnackBar(appSnack('${L10n.t('发送失败')}：$err'));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(appSnack('${L10n.t('发送失败')}：$e'));
+    } finally {
+      if (mounted) setState(() => _sendingFile = false);
+    }
+  }
+
+  /// 取文件的本地副本（放在应用缓存目录，已在 FileProvider 白名单内）
+  Future<File> _localCopyOf(FileItemModel item) async {
+    final root = await getTemporaryDirectory();
+    final dir = Directory('${root.path}${Platform.pathSeparator}share_cache');
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    final safeName = item.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final target = File(
+        '${dir.path}${Platform.pathSeparator}${_cacheKey(item.path)}_$safeName');
+    // 已有同大小缓存直接复用；大小对不上（服务端换过文件）就重下
+    if (target.existsSync()) {
+      final len = target.lengthSync();
+      if (item.size > 0 ? len == item.size : len > 0) return target;
+    }
+    final url = await FileApi.getDownloadUrl(item.path);
+    await Dio().download(
+      url,
+      target.path,
+      options: Options(receiveTimeout: const Duration(minutes: 5)),
+    );
+    return target;
+  }
+
+  /// 缓存文件名用的稳定短哈希（FNV-1a，跨进程一致）
+  String _cacheKey(String path) {
+    var h = 0x811c9dc5;
+    for (final code in path.codeUnits) {
+      h ^= code;
+      h = (h * 0x01000193) & 0xffffffff;
+    }
+    return h.toRadixString(16);
   }
 
   /// 删除当前文件（进回收站，返回列表）
@@ -1029,6 +1094,14 @@ class _PreviewPageState extends State<PreviewPage> {
             label: '分享',
             onTap: _shareCurrent,
           ),
+          // 「分享」是生成链接，「发送」是把文件本身交给别的 App
+          if (_isImage)
+            _PreviewAction(
+              icon: Icons.send_rounded,
+              label: _sendingFile ? '准备中' : '发送',
+              busy: _sendingFile,
+              onTap: _sendCurrentToApp,
+            ),
           _PreviewAction(
             icon: Icons.delete_outline,
             label: '删除',
@@ -1061,12 +1134,15 @@ class _PreviewAction extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool danger;
+  /// 处理中：图标位置换成转圈，且不可重复点击
+  final bool busy;
   final VoidCallback onTap;
 
   const _PreviewAction({
     required this.icon,
     required this.label,
     this.danger = false,
+    this.busy = false,
     required this.onTap,
   });
 
@@ -1074,12 +1150,22 @@ class _PreviewAction extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = danger ? AppColors.danger : AppColors.ink2;
     return InkWell(
-      onTap: onTap,
+      onTap: busy ? null : onTap,
       child: SizedBox.expand(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 21, color: color),
+            if (busy)
+              SizedBox(
+                width: 19,
+                height: 19,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  valueColor: AlwaysStoppedAnimation<Color>(color),
+                ),
+              )
+            else
+              Icon(icon, size: 21, color: color),
             const SizedBox(height: 4),
             Text(label,
                 style: TextStyle(
