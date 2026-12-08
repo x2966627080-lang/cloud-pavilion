@@ -2,7 +2,6 @@ package com.cloudpavilion.app
 
 import android.content.ActivityNotFoundException
 import android.content.ClipData
-import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -15,7 +14,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServicePlugin
@@ -23,12 +21,15 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.io.FileInputStream
-import java.util.UUID
 
 /// 注意：必须继承 FlutterFragmentActivity（local_auth 的 BiometricPrompt 依赖 FragmentActivity）。
 /// audio_service 的媒体按钮支持通过 provideFlutterEngine 返回其插件 engine 复刻（等价 AudioServiceActivity）。
 class MainActivity : FlutterFragmentActivity() {
+    companion object {
+        /// Dart 是否已经调过 consumeInitial（进程级，跨 Activity 重建保留）
+        private var dartConsumed = false
+    }
+
     private val channelName = "cloudreve/downloads"
     private val uploadFgChannelName = "cloudreve/upload_fg"
     private val downloadFgChannelName = "cloudreve/download_fg"
@@ -53,6 +54,8 @@ class MainActivity : FlutterFragmentActivity() {
         clearOldShareFiles()
         // 冷启动即通过分享进入：此时 intent 里带着图片 / 视频 / 音频
         handleShareIntent(intent)
+        // 新方案：ShareRelayActivity 已把文件复制好，这里只接路径
+        absorbRelayFiles(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -60,6 +63,7 @@ class MainActivity : FlutterFragmentActivity() {
         setIntent(intent)
         // 应用已在后台时从相册 / 文件管理器再次分享进来
         handleShareIntent(intent)
+        absorbRelayFiles(intent)
     }
 
     override fun provideFlutterEngine(context: Context): FlutterEngine =
@@ -109,6 +113,7 @@ class MainActivity : FlutterFragmentActivity() {
             when (call.method) {
                 // Dart 启动后主动取一次积压的分享文件
                 "consumeInitial" -> {
+                    dartConsumed = true
                     val out = mapOf<String, Any>(
                         "files" to pendingShareFiles.toList(),
                         "failed" to pendingShareFailures.toList(),
@@ -534,8 +539,49 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    /// 处理「分享到云阁」：把系统分享进来的 content:// 文件复制到应用缓存，
-    /// 再交给 Dart 侧上传（content:// 只有本进程在本次授权内能读，Dart 侧拿不到路径）。
+    /// 接收 ShareRelayActivity 已经复制好的文件清单（路径 / 名称 / 类型 / 大小）。
+    ///
+    /// 中转页负责「把 content:// 复制成真实文件」，主 Activity 只负责
+    /// 「把清单交给 Dart」。这样从文件管理器分享进来时，MainActivity 的启动
+    /// 路径与点图标完全一致，不会再出现 MIUI 上闪退的情况。
+    private fun absorbRelayFiles(intent: Intent?) {
+        val paths = intent?.getStringArrayListExtra("share_paths") ?: return
+        val names = intent.getStringArrayListExtra("share_names") ?: arrayListOf()
+        val mimes = intent.getStringArrayListExtra("share_mimes") ?: arrayListOf()
+        val sizes = intent.getStringArrayListExtra("share_sizes") ?: arrayListOf()
+        val failed = intent.getStringArrayListExtra("share_failed") ?: arrayListOf()
+        // 立刻清掉 extra：Activity 因配置变化重建时不要重复入队
+        intent.removeExtra("share_paths")
+        intent.removeExtra("share_names")
+        intent.removeExtra("share_mimes")
+        intent.removeExtra("share_sizes")
+        intent.removeExtra("share_failed")
+        if (paths.isEmpty() && failed.isEmpty()) return
+        val files = paths.filter { it.isNotEmpty() }.mapIndexed { i, p ->
+            mapOf(
+                "path" to p,
+                "name" to (names.getOrNull(i) ?: File(p).name),
+                "mime" to (mimes.getOrNull(i) ?: "application/octet-stream"),
+                "size" to (sizes.getOrNull(i) ?: "0"),
+            )
+        }
+        deliverShare(files, failed)
+    }
+
+    /// 把分享进来的文件交给 Dart：引擎 / Dart 未就绪时先攒着，等 consumeInitial 取。
+    private fun deliverShare(files: List<Map<String, String>>, failed: List<String>) {
+        if (files.isEmpty() && failed.isEmpty()) return
+        val ch = shareChannel
+        if (dartConsumed && ch != null) {
+            ch.invokeMethod("onShare", mapOf("files" to files, "failed" to failed))
+        } else {
+            pendingShareFiles.addAll(files)
+            pendingShareFailures.addAll(failed)
+        }
+    }
+
+    /// 兜底路径：主 Activity 自己被当成分享目标时（目前 manifest 已不暴露，
+    /// 保留以防系统 / 第三方直接 startActivity），把 content:// 复制到缓存再交给 Dart。
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action
@@ -584,87 +630,19 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
             if (copied.isEmpty() && failed.isEmpty()) return@Thread
-            val payload = mapOf<String, Any>(
-                "files" to copied,
-                "failed" to failed,
-            )
-            mainHandler.post {
-                val ch = shareChannel
-                if (ch != null) {
-                    ch.invokeMethod("onShare", payload)
-                } else {
-                    // Flutter 引擎还没起来（冷启动），先攒着等 Dart 调 consumeInitial
-                    pendingShareFiles.addAll(copied)
-                    pendingShareFailures.addAll(failed)
-                }
-            }
+            mainHandler.post { deliverShare(copied, failed) }
         }.start()
     }
 
-    /// 把分享进来的 Uri 复制到 files/share_inbox（不能用 cache：缓存随时可能被系统清掉，
-    /// 上传是异步的，文件得活到上传结束），返回 {path,name,mime,size}
-    private fun copySharedToInbox(uri: Uri): Map<String, String> {
-        val resolver: ContentResolver = contentResolver
-        val name = displayNameOf(uri) ?: "shared_${System.currentTimeMillis()}"
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
-        val dir = File(filesDir, "share_inbox").apply { mkdirs() }
-        val safe = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        val dest = File(dir, "${UUID.randomUUID().toString().take(8)}_$safe")
-        var copied = 0L
-        // 两条复制路径：先按流复制；流为空（部分相册 / 云端照片）再按 fd 复制
-        try {
-            resolver.openInputStream(uri).use { input ->
-                if (input != null) {
-                    dest.outputStream().use { out -> copied = input.copyTo(out) }
-                }
-            }
-        } catch (_: Exception) {
-            copied = 0
-        }
-        if (copied <= 0) {
-            try {
-                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    FileInputStream(pfd.fileDescriptor).use { input ->
-                        dest.outputStream().use { out -> copied = input.copyTo(out) }
-                    }
-                }
-            } catch (_: Exception) {
-                copied = if (dest.exists()) dest.length() else 0
-            }
-        }
-        return mapOf(
-            "path" to dest.absolutePath,
-            "name" to name,
-            "mime" to mime,
-            "size" to dest.length().toString()
-        )
-    }
+    /// 把分享进来的 Uri 复制到 files/share_inbox（实现见 [ShareInbox]）
+    private fun copySharedToInbox(uri: Uri): Map<String, String> =
+        ShareInbox.copyToInbox(this, uri)
 
     /// 删除分享中转目录里超过 24 小时的文件（上传完成后才有资格清）
-    private fun clearOldShareFiles() {
-        try {
-            val dir = File(filesDir, "share_inbox")
-            if (!dir.exists()) return
-            val expire = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
-            dir.listFiles()?.forEach { f ->
-                try {
-                    if (f.isFile && f.lastModified() < expire) f.delete()
-                } catch (_: Exception) {
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
+    private fun clearOldShareFiles() = ShareInbox.clearOld(this)
 
     /// 取 content:// 的显示名（各厂商相册普遍提供 DISPLAY_NAME）
-    private fun displayNameOf(uri: Uri): String? {
-        contentResolver.query(
-            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
-        )?.use { c ->
-            if (c.moveToFirst()) return c.getString(0)
-        }
-        return uri.lastPathSegment
-    }
+    private fun displayNameOf(uri: Uri): String? = ShareInbox.displayNameOf(this, uri)
 
     /// 用系统「打开方式」打开已下载的文件。
     ///

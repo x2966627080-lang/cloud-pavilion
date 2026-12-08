@@ -27,7 +27,6 @@ import '../../util/AppRoute.dart';
 import '../../util/DownloadManager.dart';
 import '../../util/ErrorText.dart';
 import '../../util/SpUtils.dart';
-import '../../util/ShareIntake.dart';
 import '../../util/UploadManager.dart';
 import '../../util/WorkflowTaskManager.dart';
 
@@ -109,10 +108,6 @@ class _IndexState extends State<Index>
     UploadManager.instance.listChanged.addListener(_onUploadChanged);
     // 服务器端压缩/解压任务完成时刷新当前目录列表
     WorkflowTaskManager.instance.addListener(_onWorkflowTaskChanged);
-    // 「从相册分享到云阁」进来的文件：等首页挂载 + 已登录后再处理
-    ShareIntake.instance.pending.addListener(_onSharePending);
-    ShareIntake.instance.failedCount.addListener(_onSharePending);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _onSharePending());
   }
 
   /// 系统返回键 / 侧滑返回（当前页能处理的部分）
@@ -138,62 +133,6 @@ class _IndexState extends State<Index>
     if (_folderStack.isNotEmpty) _jumpToLevel(0);
   }
 
-  /// 处理系统分享进来的文件：确认后上传到当前目录
-  bool _shareBusy = false;
-  bool _shareHinted = false;
-  Future<void> _onSharePending() async {
-    if (_shareBusy || !mounted) return;
-    final files = ShareIntake.instance.pending.value;
-    final failed = ShareIntake.instance.failedCount.value;
-    if (files.isEmpty && failed == 0) return;
-    final menu = await SpUtils.getString('currentMenu');
-    if (menu.isEmpty) {
-      // 还没进目录：给出明确提示，否则用户会以为「分享过来什么都没发生」
-      if (files.isNotEmpty && !_shareHinted) {
-        _shareHinted = true;
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(appSnack(
-              '已收到 ${files.length} 个分享文件，进入任意文件夹后即可上传'));
-        }
-      }
-      return;
-    }
-    _shareBusy = true;
-    try {
-      if (files.isEmpty) {
-        ShareIntake.instance.failedCount.value = 0;
-        ScaffoldMessenger.of(context).showSnackBar(appSnack(
-            '有 $failed 个文件读不到内容，可能是云相册里还没下载到本机'));
-        return;
-      }
-      final names = files.take(3).map((f) => f.name).join('、');
-      final more = files.length > 3 ? ' 等 ${files.length} 个文件' : '';
-      final warn = failed > 0 ? '\n（另有 $failed 个文件读不到，已跳过）' : '';
-      final ok = await showAppConfirm(
-        context: context,
-        title: '收到分享',
-        content: '「$names」$more$warn\n上传到当前目录？',
-      );
-      ShareIntake.instance.clear();
-      ShareIntake.instance.failedCount.value = 0;
-      if (!ok || !mounted) return;
-      for (final f in files) {
-        UploadManager.instance.startUpload(
-          name: f.name,
-          uri: '$menu/${Uri.encodeComponent(f.name)}',
-          sourcePath: f.path,
-          size: f.size,
-        );
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-          appSnack('已添加 ${files.length} 个上传任务，可在「传输」页查看进度'));
-    } finally {
-      _shareBusy = false;
-      // 注意：这里不能清分享中转文件 —— 上传是异步的，删早了就会传成 0 字节。
-      // 原生侧只在应用启动时清理 24 小时前的文件。
-    }
-  }
-
   /// 恢复全局视图模式（列表 / 网格 / 画廊）
   Future<void> _loadGridView() async {
     final values = await Future.wait([
@@ -213,8 +152,6 @@ class _IndexState extends State<Index>
     AppBack.goStorageRoot.removeListener(_onBackToRoot);
     UploadManager.instance.listChanged.removeListener(_onUploadChanged);
     WorkflowTaskManager.instance.removeListener(_onWorkflowTaskChanged);
-    ShareIntake.instance.pending.removeListener(_onSharePending);
-    ShareIntake.instance.failedCount.removeListener(_onSharePending);
     super.dispose();
   }
 

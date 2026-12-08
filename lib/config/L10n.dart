@@ -205,6 +205,8 @@ class L10n {
     '备份并删除': 'Back up & delete',
     '选此目录': 'Use this folder',
     '上传到': 'Upload to',
+    '上传到此文件夹': 'Upload to this folder',
+    '上传 {0} 个文件到': 'Upload {0} files to',
     '未选择上传目录': 'No folder selected',
     '缩略图大小': 'Thumbnail size',
     '搜索': 'Search',

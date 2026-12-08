@@ -3,16 +3,22 @@ import 'dart:async';
 import 'package:flutter/material.dart' hide Text;
 import 'package:cloudpavilion/config/AppText.dart';
 import 'package:flutter/services.dart';
+import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/config/BarSkin.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/page/index/account.dart';
 import 'package:cloudpavilion/page/index/category.dart';
 import 'package:cloudpavilion/page/index/download.dart';
 import 'package:cloudpavilion/page/index/index.dart';
 import 'package:cloudpavilion/page/index/localMedia.dart';
+import 'package:cloudpavilion/page/tools/FolderPicker.dart';
 import 'package:cloudpavilion/util/AppBack.dart';
+import 'package:cloudpavilion/util/ShareIntake.dart';
+import 'package:cloudpavilion/util/SpUtils.dart';
 import 'package:cloudpavilion/util/UpdateChecker.dart';
+import 'package:cloudpavilion/util/UploadManager.dart';
 
 /// 底部通栏导航：纯白底色，选中态柔和浅蓝圆角按钮
 class Bottom extends StatefulWidget {
@@ -42,14 +48,94 @@ class _BottomState extends State<Bottom> {
     UpdateChecker.check(context: context);
     // 二级页面（设置等）关闭后要求直接回到存储根目录
     AppBack.backToStorage.addListener(_onBackToStorage);
+    // 「从相册 / 文件管理器发送到云阁」进来的文件。
+    // 监听放在这一层而不是存储页：底部容器只要登录后就一直存在，
+    // 用户当时停在哪一页都能接住分享。
+    ShareIntake.instance.pending.addListener(_onSharePending);
+    ShareIntake.instance.failedCount.addListener(_onSharePending);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onSharePending());
   }
 
   @override
   void dispose() {
     AppBack.backToStorage.removeListener(_onBackToStorage);
+    ShareIntake.instance.pending.removeListener(_onSharePending);
+    ShareIntake.instance.failedCount.removeListener(_onSharePending);
     _exitTimer?.cancel();
     _pageController.dispose();
     super.dispose();
+  }
+
+  /// 系统分享进来的文件：让用户挑一个云端目录，再批量上传。
+  bool _shareBusy = false;
+
+  Future<void> _onSharePending() async {
+    if (_shareBusy || !mounted) return;
+    final files = ShareIntake.instance.pending.value;
+    final failed = ShareIntake.instance.failedCount.value;
+    if (files.isEmpty && failed == 0) return;
+    _shareBusy = true;
+    try {
+      if (files.isEmpty) {
+        ShareIntake.instance.failedCount.value = 0;
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(appSnack(
+            '有 $failed 个文件读不到内容，可能是云相册里还没下载到本机'));
+        return;
+      }
+      // 回到存储页再弹选择器：分享进来时用户可能停在相册 / 传输页，
+      // 弹窗背后得是文件列表才看得懂在选什么
+      if (_selectedIndex != 0) _switch(0);
+      // 上次分享用过的目录优先，其次是当前浏览的目录
+      final last = await SpUtils.getString('shareUploadMenu');
+      final current = await SpUtils.getString('currentMenu');
+      if (!mounted) return;
+      final start = last.isNotEmpty
+          ? last
+          : (current.isNotEmpty ? current : FileApi.myRootUri);
+      final picked = await FolderPicker.pick(
+        context,
+        startUri: start,
+        allowCopy: false,
+        title: files.length > 1
+            ? L10n.tp('上传 {0} 个文件到', [files.length])
+            : L10n.t('上传到'),
+        confirmLabel: L10n.t('上传到此文件夹'),
+      );
+      // 处理完就把这批移出队列；万一选择期间又分享进来新文件，
+      // 只删这批，不把新来的也一起清掉
+      _dropHandled(files);
+      ShareIntake.instance.failedCount.value = 0;
+      if (picked == null || !mounted) return;
+      SpUtils.setString('shareUploadMenu', picked.uri);
+      final base = picked.uri.replaceAll(RegExp(r'/+$'), '');
+      for (final f in files) {
+        UploadManager.instance.startUpload(
+          name: f.name,
+          uri: '$base/${Uri.encodeComponent(f.name)}',
+          sourcePath: f.path,
+          size: f.size,
+        );
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+          appSnack('已添加 ${files.length} 个上传任务，可在「传输」页查看进度'));
+    } finally {
+      _shareBusy = false;
+      // 选择期间又进来新的分享：接着弹一次
+      if (ShareIntake.instance.pending.value.isNotEmpty) {
+        Future.microtask(_onSharePending);
+      }
+      // 注意：不能清分享中转文件 —— 上传是异步的，删早了会传成 0 字节。
+      // 原生侧只在 App 启动时清 24 小时前的文件。
+    }
+  }
+
+  /// 只把已经处理过的这批移出队列
+  void _dropHandled(List<SharedFile> handled) {
+    final rest = ShareIntake.instance.pending.value
+        .where((f) => !handled.contains(f))
+        .toList();
+    ShareIntake.instance.pending.value = rest;
   }
 
   void _onBackToStorage() {

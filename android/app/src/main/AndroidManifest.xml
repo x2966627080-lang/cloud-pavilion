@@ -52,9 +52,30 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
-            <!-- 分享入口暂时撤下：在小米相册里点「发送到云阁」会出现闪退回相册，
-                 与 Flutter 主 Activity 被外部拉起时的生命周期有关，等换成独立中转
-                 Activity 的方案再启用，避免面板里挂一个点了没反应的入口。 -->
+            <!-- 分享入口不挂在主 Activity 上，改由下面的 ShareRelayActivity 中转：
+                 在小米文件管理器 / 相册里直接把 Flutter 主界面当分享目标拉起，
+                 会出现「闪一下退回原 App」。中转页复制完文件再正常拉起主界面。 -->
+        </activity>
+        <!-- 系统分享（发送到云阁）中转页：接收三方 App 分享的任意文件，
+             复制进应用私有目录后跳转主界面，由 Dart 侧弹出「上传到哪个文件夹」 -->
+        <activity
+                android:name=".ShareRelayActivity"
+                android:exported="true"
+                android:launchMode="singleTask"
+                android:taskAffinity="${applicationId}.share"
+                android:excludeFromRecents="true"
+                android:screenOrientation="portrait"
+                android:theme="@style/ShareRelayTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>
         </activity>
         <!-- 音频后台播放：前台服务 + 媒体按钮接收器（just_audio_background） -->
         <service android:name="com.ryanheise.audioservice.AudioService"
