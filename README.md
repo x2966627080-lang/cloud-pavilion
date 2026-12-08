@@ -17,7 +17,7 @@
 
 APK 放在 [Releases](https://github.com/x2966627080-lang/cloudreve-For-Android-APP/releases)：
 
-- 最新版：[v1.5.33](https://github.com/x2966627080-lang/cloudreve-For-Android-APP/releases/tag/v1.5.33)（约 38MB，支持 armeabi-v7a / arm64-v8a，Android 7.0 以上）
+- 最新版：[v1.5.34](https://github.com/x2966627080-lang/cloudreve-For-Android-APP/releases/tag/v1.5.34)（约 38MB，支持 armeabi-v7a / arm64-v8a，Android 7.0 以上）
 - 从 v1.5.21 及更早版本升级，需要**先卸载再装**（签名换过）；v1.5.22 之后可以直接覆盖升级
 
 ## 主要特点

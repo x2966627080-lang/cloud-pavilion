@@ -12,6 +12,7 @@ import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/model/FileListPage.dart';
 import 'package:cloudpavilion/util/MediaBackupDelete.dart';
+import 'package:cloudpavilion/util/SpUtils.dart';
 import 'package:cloudpavilion/util/TrashThumbCache.dart';
 import 'package:cloudpavilion/util/ErrorText.dart';
 import 'package:cloudpavilion/util/unlockDelete.dart';
@@ -45,7 +46,26 @@ class _TrashPageState extends State<TrashPage> {
     TrashThumbCache.warmUp().then((_) {
       if (mounted) setState(() {});
     });
+    _restoreSort();
+  }
+
+  /// 读上次用过的排序方式（字段 + 方向），读完再拉列表；
+  /// 以前每次进来都回到默认，用户改过的排序记不住。
+  Future<void> _restoreSort() async {
+    final by = await SpUtils.getString('trashOrderBy', 'updated_at');
+    final dir = await SpUtils.getString('trashOrderDir', 'asc');
+    if (!mounted) return;
+    setState(() {
+      _orderBy = by;
+      _orderDirection = dir;
+    });
     _load();
+  }
+
+  /// 记住当前排序方式，下次进入沿用
+  void _saveSort() {
+    SpUtils.setString('trashOrderBy', _orderBy);
+    SpUtils.setString('trashOrderDir', _orderDirection);
   }
 
   Future<void> _load({bool showLoading = true, bool useCache = true}) async {
@@ -97,6 +117,7 @@ class _TrashPageState extends State<TrashPage> {
       _orderBy = field;
       if (field.isEmpty) _orderDirection = '';
     });
+    _saveSort();
     _load(showLoading: false);
   }
 
@@ -308,6 +329,7 @@ class _TrashPageState extends State<TrashPage> {
                           ? 'asc'
                           : 'desc';
                     });
+                    _saveSort();
                     _load(showLoading: false);
                   },
                 ),
