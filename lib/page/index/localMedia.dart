@@ -16,6 +16,8 @@ import 'package:cloudpavilion/util/AppBack.dart';
 import 'package:cloudpavilion/util/LocalThumbCache.dart';
 import 'package:cloudpavilion/util/MediaBackupDelete.dart';
 import 'package:cloudpavilion/util/MediaDeleteBridge.dart';
+import 'package:cloudpavilion/model/UploadTaskModel.dart';
+import 'package:cloudpavilion/util/ErrorText.dart';
 import 'package:cloudpavilion/util/MediaShare.dart';
 import 'package:cloudpavilion/util/SpUtils.dart';
 import 'package:cloudpavilion/util/UploadManager.dart';
@@ -679,6 +681,96 @@ class _LocalMediaPageState extends State<LocalMediaPage>
     }
   }
 
+  /// 上传到指定云端文件夹，成功后删掉手机里的原文件（操作条上的「移到云端」）。
+  ///
+  /// 与「删除」的区别：这份文件不经过回收站，直接留在用户挑的目标目录里。
+  /// 仍然只有确实上传成功的项才会删本地，中途失败不会丢照片。
+  Future<void> _uploadToFolderAndDelete() async {
+    if (_selected.isEmpty || _deleting) return;
+
+    // 1) 选目标文件夹（起点与「上传」按钮一致，省得每次从根目录翻）
+    final cur = await SpUtils.getString('currentMenu');
+    if (!mounted) return;
+    final picked = await FolderPicker.pick(
+      context,
+      startUri: _targetMenu.isNotEmpty ? _targetMenu : (cur.isEmpty ? '/' : cur),
+      allowCopy: false,
+      title: '上传到',
+      confirmLabel: '上传到此文件夹',
+    );
+    if (picked == null || !mounted) return;
+    final dst = picked.uri;
+    if (dst != _targetMenu) {
+      setState(() => _targetMenu = dst);
+      SpUtils.setString('galleryUploadMenu', dst);
+    }
+
+    // 2) 解析成真实文件（云端 / 受保护的照片拿不到路径，跳过并计数）
+    final items = <LocalDeleteItem>[];
+    var unreadable = 0;
+    for (final a in List.of(_selected.values)) {
+      try {
+        final f = await a.file;
+        if (f == null) {
+          unreadable++;
+          continue;
+        }
+        final size = await f.length();
+        if (size <= 0) {
+          unreadable++;
+          continue;
+        }
+        final title = a.title;
+        items.add(LocalDeleteItem(
+          asset: a,
+          path: f.path,
+          name: (title != null && title.isNotEmpty)
+              ? title
+              : f.uri.pathSegments.last,
+          size: size,
+        ));
+      } catch (_) {
+        unreadable++;
+      }
+    }
+    if (!mounted) return;
+    if (items.isEmpty) {
+      SmartDialog.showToast('这些文件读不到，可能是云端 / 受保护的照片');
+      return;
+    }
+
+    // 删手机相册同样要过「所有文件访问权限」，否则每张都弹一次系统确认
+    await _ensureSilentPermission();
+    if (!mounted) return;
+
+    setState(() => _deleting = true);
+    try {
+      final outcome = await showDialog<BackupDeleteOutcome>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _MoveToCloudDialog(items: items, dirUri: dst),
+      );
+      if (!mounted || outcome == null) return;
+
+      await _applyDeleteOutcome(outcome, items.map((e) => e.asset).toList());
+      if (!mounted) return;
+
+      final parts = <String>[];
+      if (outcome.deletedLocal > 0) {
+        parts.add('已把 ${outcome.deletedLocal} 项移到云端并删掉本地');
+      }
+      if (outcome.backedUp > outcome.deletedLocal) {
+        parts.add('${outcome.backedUp - outcome.deletedLocal} 项已上传但本地未删');
+      }
+      if (unreadable > 0) parts.add('$unreadable 项读取失败');
+      if (outcome.hasFailure) parts.add('${outcome.failures.length} 项未完成');
+      SmartDialog.showToast(parts.isEmpty ? '没有可上传的项目' : parts.join('，'));
+      if (outcome.hasFailure) _showDeleteFailures(outcome.failures);
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
   /// 删除选中的本机文件。
   ///
   /// 全程静默：没有 App 内确认弹窗，也没有系统「要允许云阁删除这张照片吗」。
@@ -785,6 +877,10 @@ class _LocalMediaPageState extends State<LocalMediaPage>
       // 一张都没判定为已删：可能被系统拦下，重扫一次让列表回到真实状态
       if (outcome.backedUp > 0) await _reload();
       return;
+    }
+    // 缩略图字节还留在内存里的话，格子重绘时会先闪一下旧图，一并丢掉
+    for (final id in gone) {
+      LocalThumbCache.remove(id);
     }
     setState(() {
       _assets.removeWhere((a) => gone.contains(a.id));
@@ -1047,6 +1143,8 @@ class _LocalMediaPageState extends State<LocalMediaPage>
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        _barAction(Icons.cloud_upload_rounded, '移到云端',
+                            _deleting ? null : _uploadToFolderAndDelete),
                         _barAction(Icons.ios_share_rounded, '分享',
                             _deleting ? null : _shareSelected),
                         _barAction(Icons.open_in_new_rounded, '打开',
@@ -1741,6 +1839,173 @@ class _LocalMediaPageState extends State<LocalMediaPage>
 ///
 /// 放在弹窗里跑（而不是页面里）是为了：处理过程中页面不可交互、
 /// 也不能被误关，进度与结果始终可见。
+/// 「移到云端」进度弹窗：逐个上传到指定目录，成功后删掉手机里的原文件。
+///
+/// 跑完把结果按 [BackupDeleteOutcome] 交回页面，收尾复用删除流程那套逻辑
+/// （复查 MediaStore、摘掉列表项、清缩略图缓存）。
+class _MoveToCloudDialog extends StatefulWidget {
+  final List<LocalDeleteItem> items;
+
+  /// 目标云文件夹（FolderPicker 返回的 uri）
+  final String dirUri;
+
+  const _MoveToCloudDialog({required this.items, required this.dirUri});
+
+  @override
+  State<_MoveToCloudDialog> createState() => _MoveToCloudDialogState();
+}
+
+class _MoveToCloudDialogState extends State<_MoveToCloudDialog> {
+  int _index = 0;
+  String _name = '';
+  double _ratio = 0;
+  String _stage = '上传到云端';
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  /// 目标目录 + 文件名 → 上传 URI（目录末尾的斜杠先去掉，避免出现双斜杠）
+  String _uriOf(String name) {
+    final base = widget.dirUri.replaceAll(RegExp(r'/+$'), '');
+    return '$base/${Uri.encodeComponent(name)}';
+  }
+
+  Future<void> _run() async {
+    final uploaded = <LocalDeleteItem>[];
+    final failures = <String>[];
+    var deletedIds = <String>[];
+
+    try {
+      for (var i = 0; i < widget.items.length; i++) {
+        final it = widget.items[i];
+        if (!mounted) return;
+        setState(() {
+          _index = i;
+          _name = it.name;
+          _ratio = 0;
+        });
+        UploadTaskModel? task;
+        // UploadManager 的进度是节流通知，这里按 300ms 轮询任务快照
+        final ticker = Timer.periodic(const Duration(milliseconds: 300), (_) {
+          final t = task;
+          if (t != null && mounted) setState(() => _ratio = t.progress);
+        });
+        try {
+          final t = await UploadManager.instance.startUploadAndWait(
+            name: it.name,
+            uri: _uriOf(it.name),
+            sourcePath: it.path,
+            size: it.size,
+            onStarted: (x) => task = x,
+          );
+          if (t.status == UploadStatus.finished) {
+            uploaded.add(it);
+          } else {
+            failures.add('「${it.name}」上传未完成：${t.error ?? '未知原因'}');
+          }
+        } catch (e) {
+          failures.add('「${it.name}」上传失败：${errorText(e, '未知错误')}');
+        } finally {
+          ticker.cancel();
+        }
+      }
+
+      // 只有确实上传成功的项才删本地，失败项一律保留
+      if (uploaded.isNotEmpty) {
+        if (!mounted) return;
+        setState(() {
+          _stage = '删除手机里的原文件';
+          _name = '';
+          _ratio = 0;
+        });
+        final r =
+            await deleteLocalAssets(uploaded.map((e) => e.asset).toList());
+        deletedIds = r.deletedIds;
+        if (r.keptIds.isNotEmpty) {
+          final names = uploaded
+              .where((e) => r.keptIds.contains(e.asset.id))
+              .map((e) => e.name)
+              .join('、');
+          failures.add('$names：已上传，但手机端没能删掉');
+        }
+        if (r.error != null && r.keptIds.isEmpty && r.deletedIds.isEmpty) {
+          failures.add('手机相册删除失败：${r.error}（文件已在云端）');
+        }
+      }
+    } catch (e) {
+      // 兜底：流程异常也要退出弹窗，不能把用户卡在进度界面
+      failures.add('处理中断：${errorText(e, '未知错误')}');
+    }
+
+    if (!mounted) return;
+    Navigator.of(context).pop(BackupDeleteOutcome(
+      backedUp: uploaded.length,
+      deletedLocal: deletedIds.length,
+      deletedIds: deletedIds,
+      failures: failures,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final total = widget.items.length;
+    final done = total == 0
+        ? 0.0
+        : ((_index + _ratio) / total).clamp(0.0, 1.0).toDouble();
+    return PopScope(
+      // 处理中禁止返回键关闭弹窗，避免流程被中断
+      canPop: false,
+      child: AppDialogCard(
+        header: Text(
+          '移到云端',
+          style: TextStyle(
+            fontSize: 17,
+            fontWeight: FontWeight.w700,
+            color: AppColors.ink,
+          ),
+        ),
+        content: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '$_stage · ${total == 0 ? 0 : (_index + 1).clamp(1, total)}/$total',
+              style: TextStyle(fontSize: 13, color: AppColors.ink2),
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: done,
+                minHeight: 6,
+                backgroundColor: AppColors.line,
+                color: AppColors.primary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              _name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, color: AppColors.ink3),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '先把选中的文件上传到你挑的云端文件夹，确认上传成功后才删掉手机里的原件；'
+              '上传失败的项不会删。',
+              style: TextStyle(
+                  fontSize: 12, height: 1.45, color: AppColors.ink3),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _BackupDeleteDialog extends StatefulWidget {
   final List<LocalDeleteItem> items;
 

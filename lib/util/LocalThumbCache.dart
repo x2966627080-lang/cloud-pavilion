@@ -14,6 +14,9 @@ class LocalThumbCache {
 
   static Uint8List? get(String assetId) => _bytes[assetId];
 
+  /// 文件被删掉后把缓存一并丢掉，避免缩略图残留在格子里
+  static void remove(String assetId) => _bytes.remove(assetId);
+
   static void put(String assetId, Uint8List data) {
     _bytes.remove(assetId);
     _bytes[assetId] = data;
