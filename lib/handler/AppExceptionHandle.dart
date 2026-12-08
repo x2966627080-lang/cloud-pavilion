@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/cupertino.dart';
+import 'package:flutter/cupertino.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 import 'package:flutter/foundation.dart';
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/exception/NotLoginException.dart';

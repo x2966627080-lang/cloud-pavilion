@@ -1,5 +1,6 @@
 import 'package:cloudpavilion/util/CategoryFilter.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 import 'package:flutter/services.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/ShareApi.dart';

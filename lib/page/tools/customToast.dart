@@ -1,7 +1,8 @@
 import 'dart:math';
 
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart' hide Text;
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 
 /// 提示类型：成功（浅绿）/ 警告（浅黄）/ 失败（浅红）
 enum ToastType { success, warning, error }

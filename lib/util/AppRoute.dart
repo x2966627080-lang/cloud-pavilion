@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 
 /// 应用内推入页的统一转场：只做短距离滑动，**不做透明度淡入**。
 ///

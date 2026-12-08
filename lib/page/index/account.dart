@@ -1,11 +1,13 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/UserApi.dart';
 import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/config/ThemeController.dart';
 import 'package:cloudpavilion/config/SlideUpPageRoute.dart';
 import 'package:cloudpavilion/enums/FileType.dart';
@@ -230,6 +232,14 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
               label: '我的分享',
               onTap: () => _openSettings(const SharesPage()),
             ),
+            SettingRow(
+              icon: Icons.translate,
+              iconColor: AppColors.primary,
+              iconBg: AppColors.primarySoft,
+              label: '语言',
+              value: L10n.isEn ? 'English' : '简体中文',
+              onTap: _showLanguageSheet,
+            ),
           ],
         ),
       ],
@@ -246,6 +256,57 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
     await Navigator.push(
       context,
       AppRoute(builder: (_) => AppPageSurface(child: page)),
+    );
+  }
+
+  /// 语言切换：中文 / English。
+  ///
+  /// 切换会重建整个 App（main.dart 用语言当 key），所以会回到首页，
+  /// 这是为了让 `const Text('中文')` 也重新 build 一次、应用新字典。
+  void _showLanguageSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 12),
+            const SheetHandle(),
+            const SizedBox(height: 14),
+            Text(
+              '语言',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: AppColors.ink,
+              ),
+            ),
+            const SizedBox(height: 8),
+            _langTile(ctx, '简体中文', AppLang.zh),
+            _langTile(ctx, 'English', AppLang.en),
+            const SizedBox(height: 10),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _langTile(BuildContext ctx, String title, AppLang target) {
+    final selected = L10n.lang.value == target;
+    return ListTile(
+      title: Text(title, style: const TextStyle(fontSize: 14)),
+      trailing: selected
+          ? Icon(Icons.check, size: 18, color: AppColors.primary)
+          : null,
+      onTap: () async {
+        Navigator.pop(ctx);
+        if (selected) return;
+        await L10n.set(target);
+      },
     );
   }
 

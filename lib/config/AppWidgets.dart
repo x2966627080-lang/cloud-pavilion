@@ -2,7 +2,9 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
 
 import '../api/FileApi.dart';
@@ -26,7 +28,7 @@ SnackBar appSnack(String message) => SnackBar(
 InputDecoration appFieldDecoration(String label, {String? hint}) =>
     InputDecoration(
       labelText: label,
-      hintText: hint,
+      hintText: L10n.t(hint ?? ''),
       labelStyle: TextStyle(fontSize: 13, color: AppColors.ink2),
       hintStyle: TextStyle(fontSize: 12.5, color: AppColors.ink3),
       contentPadding:

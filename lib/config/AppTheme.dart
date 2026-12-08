@@ -1,5 +1,6 @@
 import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 
 /// CloudReve 设计令牌 —— 简约现代风 v1（支持浅色 / 深色 + 个性化配色）
 ///

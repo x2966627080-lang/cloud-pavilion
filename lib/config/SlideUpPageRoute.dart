@@ -1,4 +1,5 @@
-import 'package:flutter/cupertino.dart';
+import 'package:flutter/cupertino.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/page/login/users.dart';
 
 Route SlideUpPageRoute(Widget page) {

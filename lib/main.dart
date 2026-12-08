@@ -1,7 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
 import 'package:flutter/services.dart';
 import 'package:cloudpavilion/config/AppBackground.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/config/Personalization.dart';
 import 'package:cloudpavilion/config/ThemeController.dart';
 import 'package:cloudpavilion/page/index/bottomBar.dart';
@@ -31,6 +33,8 @@ void main() {
 
 /// 异步启动流程：初始化各插件/本地状态后返回要 runApp 的根 Widget。
 Future<Widget> bootstrap() async {
+  // 界面语言要在首帧前就位，否则会先闪一下中文再变英文
+  await L10n.load();
   // 个性化配色（主背景 / 顶栏 / 底栏 / 主题色）要在首帧前就位，
   // 否则启动瞬间会先闪一下默认配色
   await Personalization.load();
@@ -91,7 +95,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     // 否则未捕获异常会被 AppExceptionHandle 兜底成「系统错误」toast）
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setApplicationSwitcherDescription(
-              const ApplicationSwitcherDescription(label: '云阁'))
+              ApplicationSwitcherDescription(label: L10n.t('云阁')))
           .catchError((Object _) {
         // 平台错误忽略，不影响使用
       });
@@ -129,11 +133,14 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       toastBuilder: (String msg) => CustomToast(msg),
     );
     // 个性化配色变化时重建 MaterialApp：ThemeData 换成新实例，
-    // 所有订阅 Theme 的页面（各页 build 里的 Theme.of）跟着刷新
-    return ValueListenableBuilder<int>(
-      valueListenable: Personalization.revision,
-      builder: (context, _, __) => MaterialApp(
-        title: '云阁',
+    // 所有订阅 Theme 的页面（各页 build 里的 Theme.of）跟着刷新。
+    // 语言切换额外换一个 key：key 变了整棵树重建，连 const Text('中文')
+    // 也会重新 build，AppText 的字典翻译才生效（代价是回到首页）。
+    return AnimatedBuilder(
+      animation: Listenable.merge([Personalization.revision, L10n.lang]),
+      builder: (context, _) => MaterialApp(
+        key: ValueKey('app-${L10n.code}'),
+        title: L10n.t('云阁'),
         theme: AppTheme.light,
         darkTheme: AppTheme.dark,
         themeMode: _mode,

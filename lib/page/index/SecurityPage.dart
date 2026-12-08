@@ -1,6 +1,8 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/SecurityApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
@@ -290,7 +292,7 @@ class _PasswordField extends StatelessWidget {
               obscureText: true,
               style: TextStyle(fontSize: 14, color: AppColors.ink),
               decoration: InputDecoration(
-                hintText: hint,
+                hintText: L10n.t(hint),
                 hintStyle: TextStyle(fontSize: 14, color: AppColors.ink3),
                 border: InputBorder.none,
                 contentPadding: EdgeInsets.zero,

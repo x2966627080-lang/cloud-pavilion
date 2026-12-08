@@ -1,5 +1,7 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/api/AuthApi.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
@@ -122,7 +124,7 @@ class _LoginState extends State<Login> {
                           const SizedBox(height: 10),
                           _LoginField(
                             icon: Icons.email_outlined,
-                            hintText: '用户邮箱',
+                            hintText: L10n.t('用户邮箱'),
                             controller: _emailController,
                             keyboardType: TextInputType.emailAddress,
                           ),
@@ -142,7 +144,7 @@ class _LoginState extends State<Login> {
                           const SizedBox(height: 10),
                           _LoginField(
                             icon: Icons.lock_outline,
-                            hintText: '登录密码',
+                            hintText: L10n.t('登录密码'),
                             controller: _passwordController,
                             obscure: true,
                             keyboardType: TextInputType.visiblePassword,

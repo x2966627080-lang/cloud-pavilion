@@ -1,4 +1,6 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
@@ -141,7 +143,7 @@ class _SearchPageState extends State<SearchPage> {
                       style: TextStyle(
                           fontSize: 14.5, color: AppColors.ink),
                       decoration: InputDecoration(
-                        hintText: '搜索文件名',
+                        hintText: L10n.t('搜索文件名'),
                         hintStyle: TextStyle(color: AppColors.ink3),
                         border: InputBorder.none,
                         prefixIcon: Icon(Icons.search,

@@ -1,7 +1,9 @@
 import 'dart:ui' show ImageFilter;
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Text;
+import 'package:cloudpavilion/config/AppText.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:flutter/services.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/ShareApi.dart';
@@ -936,7 +938,7 @@ class _PreviewPageState extends State<PreviewPage> {
         cursorColor: AppColors.primary,
         decoration: InputDecoration(
           border: InputBorder.none,
-          hintText: '输入内容…',
+          hintText: L10n.t('输入内容…'),
           hintStyle: TextStyle(color: AppColors.ink3),
           contentPadding: const EdgeInsets.all(12),
         ),
