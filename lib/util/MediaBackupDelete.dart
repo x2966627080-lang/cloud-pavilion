@@ -4,6 +4,7 @@ import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/model/UploadTaskModel.dart';
 import 'package:cloudpavilion/util/ErrorText.dart';
 import 'package:cloudpavilion/util/MediaDeleteBridge.dart';
+import 'package:cloudpavilion/util/TrashThumbCache.dart';
 import 'package:cloudpavilion/util/UploadManager.dart';
 import 'package:photo_manager/photo_manager.dart';
 
@@ -27,11 +28,16 @@ class BackupResult {
   final bool ok;
   final String message;
 
-  const BackupResult.success([this.message = ''])
+  /// 实际写进云端的文件名（重名会加序号 / 时间戳）。
+  /// 回收站里显示的就是这个名字，缩略图缓存也按它建索引。
+  final String cloudName;
+
+  const BackupResult.success([this.message = '', this.cloudName = ''])
       : ok = true;
 
   const BackupResult.failure(this.message)
-      : ok = false;
+      : ok = false,
+        cloudName = '';
 }
 
 /// 批量「备份并删除」的最终结果
@@ -190,7 +196,7 @@ class MediaBackupSession {
       try {
         // skipSoftDelete 默认 false → 进回收站，30 天内可在「回收站」页恢复
         await FileApi.deleteFiles([uri]);
-        return const BackupResult.success();
+        return BackupResult.success('', safeName);
       } catch (e) {
         return BackupResult.failure(
             '已上传但移入回收站失败：${errorText(e, '未知错误')}');
@@ -241,6 +247,8 @@ Future<BackupDeleteOutcome> backupAndDeleteLocal(
           name: it.name, path: it.path, size: it.size);
       if (r.ok) {
         backed.add(it);
+        // 回收站里的 URI 取不到云端缩略图，趁手机上的原图还在先存一份
+        await TrashThumbCache.remember(it.asset, r.cloudName);
       } else {
         failures.add('「${it.name}」未删除（备份失败：${r.message}）');
       }

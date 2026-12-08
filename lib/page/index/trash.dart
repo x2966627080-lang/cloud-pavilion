@@ -1,9 +1,17 @@
+import 'dart:io';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
+import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/model/FileListPage.dart';
+import 'package:cloudpavilion/util/MediaBackupDelete.dart';
+import 'package:cloudpavilion/util/TrashThumbCache.dart';
 import 'package:cloudpavilion/util/ErrorText.dart';
 import 'package:cloudpavilion/util/unlockDelete.dart';
 
@@ -18,9 +26,9 @@ class TrashPage extends StatefulWidget {
 class _TrashPageState extends State<TrashPage> {
   List<FileItemModel> _items = [];
   bool _loading = true;
-  // 排序
-  String _orderBy = '';
-  String _orderDirection = '';
+  // 排序：默认按删除时间升序（最早删的排最前），仍可在右上角切换
+  String _orderBy = 'updated_at';
+  String _orderDirection = 'asc';
   /// 下一页游标（游标分页；空串表示已到末页）
   String _nextToken = '';
   /// 是否正在加载下一页（防重复触发）
@@ -32,6 +40,10 @@ class _TrashPageState extends State<TrashPage> {
   @override
   void initState() {
     super.initState();
+    // 回收站里的「相册备份」拿不到云端缩略图，读本地缓存那份
+    TrashThumbCache.warmUp().then((_) {
+      if (mounted) setState(() {});
+    });
     _load();
   }
 
@@ -87,8 +99,14 @@ class _TrashPageState extends State<TrashPage> {
     _load(showLoading: false);
   }
 
-  /// 恢复文件
+  /// 恢复文件。
+  ///
+  /// 从手机相册「备份并删除」来的照片 / 视频，恢复时除了在云端撤销删除，
+  /// 还要把文件重新写回手机相册 —— 否则用户点了恢复，手机相册里还是空的，
+  /// 文件其实躺回了云端「相册备份」文件夹里。
   Future<void> _restore(FileItemModel obj) async {
+    final fromAlbum = TrashThumbCache.isAlbumBackupName(obj.name) ||
+        obj.path.contains('相册备份');
     try {
       await FileApi.restoreFiles([obj.path]);
     } catch (e) {
@@ -98,10 +116,93 @@ class _TrashPageState extends State<TrashPage> {
           .showSnackBar(appSnack('恢复失败：${errorText(e, '未知错误')}'));
       return;
     }
+
+    if (fromAlbum) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(appSnack('正在把「${obj.name}」写回手机相册…'));
+      final err = await _writeBackToGallery(obj);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(appSnack(err == null
+          ? '已恢复到手机相册「CloudPavilion」，云端「相册备份」保留一份'
+          : '已在云端恢复，但写回手机相册失败：$err'));
+      if (err == null) await TrashThumbCache.forget(obj.name);
+    } else {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(appSnack('已恢复「${obj.name}」'));
+    }
+
     _load(showLoading: false, useCache: false);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(appSnack('已恢复「${obj.name}」'));
+  }
+
+  /// 把回收站里恢复出来的相册备份下载回手机相册（MediaStore 插图库）。
+  /// 成功返回 null，失败返回给用户看的原因。
+  Future<String?> _writeBackToGallery(FileItemModel obj) async {
+    File? tmp;
+    try {
+      // 恢复后文件回到了「相册备份」，用它的真实路径取直链（回收站 URI 不能下载）
+      final session = MediaBackupSession();
+      await session.prepare();
+      final data = await FileApi.listFiles(session.dirUri, useCache: false);
+      final page = FileListPage.fromData(data);
+      FileItemModel? target;
+      for (final it in page.items) {
+        if (it.name == obj.name) {
+          target = it;
+          break;
+        }
+      }
+      if (target == null) return '云端「相册备份」里没找到同名文件';
+
+      final url = await FileApi.getDownloadUrl(target.path, download: false);
+      final dir = await getTemporaryDirectory();
+      final safeName = obj.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+      tmp = File('${dir.path}${Platform.pathSeparator}restore_$safeName');
+      await Dio().download(url, tmp.path);
+      if (!tmp.existsSync() || await tmp.length() == 0) return '下载到的文件是空的';
+
+      if (FileType.isVideo(obj.type, obj.name)) {
+        await PhotoManager.editor.saveVideo(tmp,
+            title: obj.name, relativePath: 'CloudPavilion');
+      } else {
+        await PhotoManager.editor.saveImageWithPath(tmp.path,
+            title: obj.name, relativePath: 'CloudPavilion');
+      }
+      return null;
+    } catch (e) {
+      return errorText(e, '未知错误');
+    } finally {
+      if (tmp != null) {
+        try {
+          if (tmp.existsSync()) await tmp.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// 行首：相册备份来的用本地缓存的缩略图（云端回收站取不到图），其余走云缩略图
+  Widget _leadingOf(FileItemModel obj) {
+    final local = TrashThumbCache.thumbFile(obj.name);
+    if (local != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: Image.file(
+          local,
+          width: 44,
+          height: 44,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) =>
+              FileTile(type: obj.type, name: obj.name),
+        ),
+      );
+    }
+    return GridThumb(
+      key: ValueKey('trash-${obj.path}'),
+      file: obj,
+      size: 44,
+      borderRadius: 10,
+    );
   }
 
   /// 彻底删除
@@ -253,11 +354,8 @@ class _TrashPageState extends State<TrashPage> {
                               type: obj.type,
                               name: obj.name,
                               meta: '${formatBytes(obj.size)} · ${_dateOf(obj)}',
-                              leading: Opacity(
-                                opacity: 0.55,
-                                child: FileTile(
-                                    type: obj.type, name: obj.name),
-                              ),
+                              // 回收站里也画真实缩略图，删掉的文件一眼能认出来
+                              leading: _leadingOf(obj),
                               trailing: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [

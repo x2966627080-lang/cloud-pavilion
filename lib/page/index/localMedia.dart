@@ -209,26 +209,11 @@ class _LocalMediaPageState extends State<LocalMediaPage>
     _resumeSignal = null;
   }
 
+  /// 上一次上传到的目录（只作为下次选目录时的起点，不再在顶栏展示）
   Future<void> _loadTarget() async {
     final own = await SpUtils.getString('galleryUploadMenu');
-    final cur = await SpUtils.getString('currentMenu');
-    if (!mounted) return;
-    setState(() => _targetMenu = own.isNotEmpty ? own : cur);
-  }
-
-  Future<void> _pickTarget() async {
-    final start = _targetMenu.isEmpty ? '/' : _targetMenu;
-    final r = await FolderPicker.pick(
-      context,
-      startUri: start,
-      allowCopy: false,
-      title: '上传到',
-      confirmLabel: '选此目录',
-    );
-    if (r == null || !mounted) return;
-    await SpUtils.setString('galleryUploadMenu', r.uri);
-    if (!mounted) return;
-    setState(() => _targetMenu = r.uri);
+    if (!mounted || own.isEmpty) return;
+    setState(() => _targetMenu = own);
   }
 
   @override
@@ -627,15 +612,31 @@ class _LocalMediaPageState extends State<LocalMediaPage>
       return;
     }
     if (widget.embedded) {
-      if (_targetMenu.isEmpty) {
-        SmartDialog.showToast('先在「存储」页进入一个文件夹，或点上方选择上传目录');
-        return;
+      // 上传目标目录在「点上传」这一步才问，不再用顶栏预先选一个。
+      // 起点给「存储」页当前目录，省得每次都从根目录翻。
+      final cur = await SpUtils.getString('currentMenu');
+      if (!mounted) return;
+      final picked = await FolderPicker.pick(
+        context,
+        startUri: _targetMenu.isNotEmpty
+            ? _targetMenu
+            : (cur.isEmpty ? '/' : cur),
+        allowCopy: false,
+        title: '上传到',
+        confirmLabel: '上传到此文件夹',
+      );
+      if (picked == null || !mounted) return;
+      final dst = picked.uri;
+      // 记住这次选的目录，下次选目录时直接从这儿起步
+      if (dst != _targetMenu) {
+        setState(() => _targetMenu = dst);
+        SpUtils.setString('galleryUploadMenu', dst);
       }
       var added = 0;
       for (final p in picks) {
         UploadManager.instance.startUpload(
           name: p.name,
-          uri: '$_targetMenu/${Uri.encodeComponent(p.name)}',
+          uri: '$dst/${Uri.encodeComponent(p.name)}',
           sourcePath: p.path,
           size: p.size,
         );
@@ -960,38 +961,10 @@ class _LocalMediaPageState extends State<LocalMediaPage>
           ),
         ],
         bottom: PreferredSize(
-          preferredSize: Size.fromHeight(widget.embedded ? 76 : 44),
+          preferredSize: const Size.fromHeight(44),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (widget.embedded)
-                InkWell(
-                  onTap: _pickTarget,
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.fromLTRB(pagePad, 2, pagePad, 6),
-                    child: Row(
-                      children: [
-                        Icon(Icons.cloud_upload_outlined,
-                            size: 15, color: AppColors.ink3),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            _targetMenu.isEmpty
-                                ? '未选择上传目录（点此选择）'
-                                : '上传到 ${_targetMenu == '/' ? '根目录' : _targetMenu}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 11.5, color: AppColors.ink3),
-                          ),
-                        ),
-                        Icon(Icons.chevron_right,
-                            size: 16, color: AppColors.ink3),
-                      ],
-                    ),
-                  ),
-                ),
               SizedBox(
                 height: 44,
                 child: Row(

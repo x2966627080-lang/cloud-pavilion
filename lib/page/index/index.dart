@@ -441,8 +441,9 @@ class _IndexState extends State<Index>
                       icon: Icons.music_note,
                       onTap: () => Navigator.push(
                         context,
-                        MaterialPageRoute(
-                            builder: (_) => const AudioPlayerPage()),
+                        AppSlideRoute(
+                            builder: (_) => AppPageSurface(
+                                child: const AudioPlayerPage())),
                       ),
                       child: Icon(Icons.music_note,
                           size: 22, color: AppColors.primary),
@@ -837,9 +838,155 @@ class _IndexState extends State<Index>
     }
   }
 
-  /// 列表视图项
-  Widget _buildListItem(BuildContext context, int index) {
-    final obj = currentList[index];
+  /// 拖动状态：本次拖动是否真的移动过手指。
+  ///
+  /// 长按之后「一动不动就松手」是原来的「进入多选」，只有真的拖了才算拖动，
+  /// 两者的区分全靠这个标记（Draggable 的 onDragEnd 都会回调）。
+  bool _dragMoved = false;
+
+  /// 非多选态才允许拖动（多选态里长按是用来连选的）
+  bool get _canDrag => !selectionMode;
+
+  /// 文件行 / 格子的缩略图。图片、视频、音频、文档都会去取缩略图，
+  /// 其它类型 GridThumb 内部自动回退成类型图标。
+  Widget _thumb(FileItemModel obj, {double size = 44, double radius = 10}) {
+    return GridThumb(
+      key: ValueKey('thumb-${obj.path}-$size'),
+      file: obj,
+      size: size,
+      borderRadius: radius,
+    );
+  }
+
+  /// 拖动外壳：长按抓起 → 松手落在文件夹上就移动过去。
+  ///
+  /// 文件夹自己既是「可拖走的东西」，也是「可放进去的目标」，
+  /// 所以先包 DragTarget 再包 LongPressDraggable。
+  Widget _wrapDrag(FileItemModel obj, Widget child) {
+    final body = obj.isDir ? _dropZone(obj, child) : child;
+    if (!_canDrag) return body;
+    return LongPressDraggable<FileItemModel>(
+      data: obj,
+      delay: const Duration(milliseconds: 320),
+      hapticFeedbackOnStart: true,
+      feedback: _dragFeedback(obj),
+      childWhenDragging: Opacity(opacity: 0.35, child: body),
+      onDragStarted: () => _dragMoved = false,
+      onDragUpdate: (_) => _dragMoved = true,
+      onDragEnd: (details) {
+        if (details.wasAccepted || _dragMoved) return;
+        // 长按没挪动就松手：保持老行为，进入多选并选中这一项
+        setSelectionMode(true);
+        toggleSelect(obj);
+      },
+      child: body,
+    );
+  }
+
+  /// 文件夹作为放置目标：有东西悬在上面时描边高亮
+  Widget _dropZone(FileItemModel folder, Widget child) {
+    return DragTarget<FileItemModel>(
+      onWillAcceptWithDetails: (d) => _canDropInto(d.data, folder),
+      onAcceptWithDetails: (d) => _dropInto(d.data, folder),
+      builder: (context, candidate, rejected) {
+        final hot = candidate.isNotEmpty;
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 130),
+          curve: Curves.easeOut,
+          decoration: BoxDecoration(
+            color: hot ? AppColors.primarySoft : Colors.transparent,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: hot ? AppColors.primary : Colors.transparent,
+              width: 1.4,
+            ),
+          ),
+          child: child,
+        );
+      },
+    );
+  }
+
+  bool _canDropInto(FileItemModel src, FileItemModel folder) {
+    if (!folder.isDir) return false;
+    if (src.path == folder.path) return false;
+    // 不能把文件夹塞进它自己的子目录里
+    if (folder.path.startsWith('$src.path/')) return false;
+    // 本来就在这个文件夹里，没必要动
+    if (_parentOf(src.path) == folder.path) return false;
+    return true;
+  }
+
+  String _parentOf(String path) {
+    final i = path.lastIndexOf('/');
+    return i <= 0 ? '/' : path.substring(0, i);
+  }
+
+  /// 拖到文件夹上松手 → 真正移动
+  Future<void> _dropInto(FileItemModel src, FileItemModel folder) async {
+    HapticFeedback.mediumImpact();
+    try {
+      await FileApi.moveOrCopyFiles([src.path], folder.path);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+          appSnack('移动到「${folder.name}」失败：${errorText(e, '未知错误')}'));
+      return;
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(appSnack('已把「${src.name}」移到「${folder.name}」'));
+    await _refresh();
+  }
+
+  /// 跟着手指走的小卡片（不用缩略图，避免拖动期间再发缩略图请求）
+  Widget _dragFeedback(FileItemModel obj) {
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 220),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppColors.primary, width: 1.2),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: .12),
+              blurRadius: 14,
+              offset: const Offset(0, 6),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(FileType.getIconByTypeAndName(obj.type, obj.name),
+                size: 18,
+                color: FileType.getColorByValue(obj.type, obj.name)),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                obj.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: AppColors.ink),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 列表视图项（外壳只负责拖动，内容在 _listItemInner）
+  Widget _buildListItem(BuildContext context, int index) =>
+      _wrapDrag(currentList[index], _listItemInner(currentList[index]));
+
+  Widget _listItemInner(FileItemModel obj) {
     final isSelected = selectionMode && selected.contains(obj);
     return ItemEnter(
       child: FileRow(
@@ -856,10 +1003,11 @@ class _IndexState extends State<Index>
                   child: RoundCheck(on: isSelected),
                 ),
                 const SizedBox(width: 12),
-                FileTile(type: obj.type, name: obj.name),
+                _thumb(obj),
               ],
             )
-          : null,
+          // 列表里也画真实缩略图（图片/视频/音频/文档），其它类型自动回退图标
+          : _thumb(obj),
       trailing: selectionMode
           ? null
           : Icon(Icons.chevron_right, size: 20, color: AppColors.ink3),
@@ -870,29 +1018,35 @@ class _IndexState extends State<Index>
           _openFile(obj);
         }
       },
-      onLongPress: (details) {
-        // 与网格页一致：长按直接进入多选并选中当前项，底部展示操作栏
-        if (!selectionMode) {
-          setSelectionMode(true);
-        }
-        toggleSelect(obj);
-      },
+      // 可拖动时长按交给 LongPressDraggable；长按不动松手仍会进多选
+      onLongPress: _canDrag
+          ? null
+          : (details) {
+              if (!selectionMode) {
+                setSelectionMode(true);
+              }
+              toggleSelect(obj);
+            },
       ),
     );
   }
 
-  /// 网格视图项
-  Widget _buildGridItem(BuildContext context, int index) {
-    final obj = currentList[index];
+  /// 网格视图项（外壳只负责拖动，内容在 _gridItemInner）
+  Widget _buildGridItem(BuildContext context, int index) =>
+      _wrapDrag(currentList[index], _gridItemInner(currentList[index]));
+
+  Widget _gridItemInner(FileItemModel obj) {
     final isSelected = selectionMode && selected.contains(obj);
     return ItemEnter(
       child: GestureDetector(
-        onLongPressStart: (details) {
-          if (!selectionMode) {
-            setSelectionMode(true);
-          }
-          toggleSelect(obj);
-        },
+        onLongPressStart: _canDrag
+            ? null
+            : (details) {
+                if (!selectionMode) {
+                  setSelectionMode(true);
+                }
+                toggleSelect(obj);
+              },
         onTap: () {
           if (selectionMode) {
             toggleSelect(obj);
@@ -936,19 +1090,24 @@ class _IndexState extends State<Index>
     );
   }
 
-  /// 画廊项：方形大缩略图近全屏铺满、无文字；视频叠加小播放角标；支持多选
-  Widget _buildGalleryItem(FileItemModel obj) {
+  /// 画廊项（外壳只负责拖动，内容在 _galleryItemInner）
+  Widget _buildGalleryItem(FileItemModel obj) =>
+      _wrapDrag(obj, _galleryItemInner(obj));
+
+  Widget _galleryItemInner(FileItemModel obj) {
     final isSelected = selectionMode && selected.contains(obj);
     return LayoutBuilder(
       builder: (context, constraints) {
         final tile = constraints.maxWidth;
         return GestureDetector(
-          onLongPressStart: (details) {
-            if (!selectionMode) {
-              setSelectionMode(true);
-            }
-            toggleSelect(obj);
-          },
+          onLongPressStart: _canDrag
+              ? null
+              : (details) {
+                  if (!selectionMode) {
+                    setSelectionMode(true);
+                  }
+                  toggleSelect(obj);
+                },
           onTap: () {
             if (selectionMode) {
               toggleSelect(obj);
@@ -1022,7 +1181,9 @@ class _IndexState extends State<Index>
       AudioPlayerService.instance.playFromLibrary(obj);
       Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => const AudioPlayerPage()),
+        AppSlideRoute(
+            builder: (_) => AppPageSurface(
+                child: const AudioPlayerPage())),
       );
       return;
     }

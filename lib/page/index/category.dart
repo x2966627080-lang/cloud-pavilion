@@ -430,7 +430,9 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
       AudioPlayerService.instance.playFromLibrary(obj);
       Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => const AudioPlayerPage()),
+        AppSlideRoute(
+            builder: (_) => AppPageSurface(
+                child: const AudioPlayerPage())),
       );
       return;
     }

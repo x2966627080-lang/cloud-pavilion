@@ -353,33 +353,24 @@ class _DownloadState extends State<Download>
               ),
             ),
           ),
-          // 计数徽标 + 选中高亮：监听任务状态与标签切换，轻量刷新不重建整页
-          ListenableBuilder(
-            listenable: Listenable.merge([
-              DownloadManager.instance,
-              UploadManager.instance,
-              _tabController,
-            ]),
-            builder: (context, _) {
-              final activeD = DownloadManager.instance.tasks
-                  .where((t) => t.status == DownloadStatus.downloading)
-                  .length;
-              final activeU = UploadManager.instance.tasks
-                  .where((t) => t.status == UploadStatus.uploading)
-                  .length;
-              return Padding(
-                padding: const EdgeInsets.symmetric(horizontal: pagePad),
-                child: _Segmented(
-                  labels: const ['下载', '上传'],
-                  counts: ['$activeD', '$activeU'],
-                  index: _tabController.index,
-                  onChanged: (i) {
-                    if (_selecting) _exitSelect();
-                    _tabController.index = i;
-                  },
-                ),
-              );
-            },
+          // 分段切换（下载 / 上传）。
+          // 之前标签后面跟一个「进行中任务数」的计数，但那个数永远是 0：
+          // 任务模型里的 status 在批量/续传路径上会停在别的枚举值上，
+          // 计数等于一直骗人 —— 按用户要求直接去掉，只留标签本身。
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: pagePad),
+            child: ListenableBuilder(
+              listenable: _tabController,
+              builder: (context, _) => _Segmented(
+                labels: const ['下载', '上传'],
+                counts: const ['', ''],
+                index: _tabController.index,
+                onChanged: (i) {
+                  if (_selecting) _exitSelect();
+                  _tabController.index = i;
+                },
+              ),
+            ),
           ),
           Expanded(
             child: TabBarView(

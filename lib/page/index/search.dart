@@ -5,8 +5,10 @@ import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/model/FileListPage.dart';
+import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/page/preview/AudioPlayerPage.dart';
 import 'package:cloudpavilion/page/preview/PreviewPage.dart';
+import 'package:cloudpavilion/util/AppRoute.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
 
 /// 文件搜索页（V4 list files 支持 name 查询条件）
@@ -256,7 +258,9 @@ class _SearchPageState extends State<SearchPage> {
               AudioPlayerService.instance.playFromLibrary(obj);
               Navigator.push(
                 context,
-                MaterialPageRoute(builder: (_) => const AudioPlayerPage()),
+                AppSlideRoute(
+                    builder: (_) => AppPageSurface(
+                        child: const AudioPlayerPage())),
               );
               return;
             }

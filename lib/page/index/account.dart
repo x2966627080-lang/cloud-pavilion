@@ -1,7 +1,6 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/UserApi.dart';
 import 'package:cloudpavilion/config/AppPageSurface.dart';
@@ -14,21 +13,15 @@ import 'package:cloudpavilion/page/index/SecurityPage.dart';
 import 'package:cloudpavilion/page/index/PersonalizationPage.dart';
 import 'package:cloudpavilion/page/index/shares.dart';
 import 'package:cloudpavilion/page/login/users.dart';
-import 'package:cloudpavilion/util/AppCache.dart';
 import 'package:cloudpavilion/util/AppRoute.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
 import 'package:cloudpavilion/util/AuthState.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
 import 'package:cloudpavilion/util/TokenAutoRefresh.dart';
 import 'package:cloudpavilion/util/TokenManager.dart';
-import 'package:cloudpavilion/util/UpdateChecker.dart';
 import 'package:cloudpavilion/util/UploadManager.dart';
 import 'package:intl/intl.dart';
 import '../../util/SpUtils.dart';
-import 'package:url_launcher/url_launcher.dart';
-
-/// 原生下载相关通道
-const _downloadsChannel = MethodChannel('cloudreve/downloads');
 
 /// 用户信息页
 class Account extends StatefulWidget {
@@ -50,7 +43,6 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
     },
     "userName": ""
   };
-  final Uri _url = Uri.parse('https://github.com/Miriy-been/cloud-pavilion');
   late String _freshTime = "";
   late int _used = 0;
   late int _total = 1;
@@ -58,47 +50,11 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
   /// 容量卡入场动画重播计数（下拉刷新 / 重新进入页面时 +1）
   int _replayTick = 0;
 
-  /// 下载路径模式：system=系统下载目录 app=应用专属目录
-  String _downloadMode = 'app';
-
   // 控件被创建的时候，会执行 initState
   @override
   void initState() {
     super.initState();
     getUserInfo();
-    _loadDownloadMode();
-  }
-
-  /// 一键清除本地缓存（图片缩略图 / 已缓存音乐 / 下载临时文件）
-  Future<void> _clearCache() async {
-    final size = await AppCache.totalCacheSize();
-    if (!mounted) return;
-    if (size <= 0) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(appSnack('当前没有可清理的缓存'));
-      return;
-    }
-    final confirmed = await showAppConfirm(
-      context: context,
-      title: '清除缓存',
-      content: '将清除 ${formatBytes(size)} 缓存（图片缩略图、已缓存的音乐等），'
-          '清除后下次打开会自动重新加载。确定清除吗？',
-      confirmText: '清除',
-      danger: true,
-    );
-    if (!confirmed) return;
-    final freed = await AppCache.clearAllCache();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(appSnack('已清除 ${formatBytes(freed)} 缓存'));
-  }
-
-  /// 恢复下载路径模式
-  Future<void> _loadDownloadMode() async {
-    final mode = await SpUtils.getString('downloadDirMode', 'system');
-    if (mounted && mode != _downloadMode) {
-      setState(() => _downloadMode = mode);
-    }
   }
 
   @override
@@ -176,72 +132,6 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
             ),
             const SliverToBoxAdapter(child: SizedBox(height: 24)),
           ],
-        ),
-      ),
-    );
-  }
-
-  /// 赞赏码内容（置于「支持开发者」折叠面板内）
-  Widget _buildRewardBody() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
-      child: Column(
-        children: [
-          GestureDetector(
-            onTap: _showRewardPreview,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: Image.asset(
-                'images/赞赏码.png',
-                width: 180,
-                height: 180,
-                fit: BoxFit.cover,
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            '如果觉得好用，欢迎扫码支持一下',
-            style: TextStyle(fontSize: 12, color: AppColors.ink3),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 赞赏码大图预览
-  void _showRewardPreview() {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: AppColors.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SheetHandle(),
-              const SizedBox(height: 12),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.asset(
-                  'images/赞赏码.png',
-                  width: 280,
-                  height: 280,
-                  fit: BoxFit.cover,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '感谢支持',
-                style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.ink),
-              ),
-            ],
-          ),
         ),
       ),
     );
@@ -342,83 +232,6 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
             ),
           ],
         ),
-        const SizedBox(height: 12),
-        // 低频：更多设置（折叠面板）
-        GroupCard(
-          children: [
-            ExpansionTile(
-              tilePadding: const EdgeInsets.symmetric(horizontal: 14),
-              childrenPadding: EdgeInsets.zero,
-              shape: const Border(),
-              collapsedShape: const Border(),
-              iconColor: AppColors.ink3,
-              collapsedIconColor: AppColors.ink3,
-              leading: _tileIcon(Icons.tune, FileType.DOC.fg, FileType.DOC.bg),
-              title: Text(
-                '更多设置',
-                style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w500,
-                    color: AppColors.ink),
-              ),
-              children: [
-                SettingRow(
-                  icon: Icons.forum_outlined,
-                  iconColor: AppColors.warning,
-                  iconBg: AppColors.warningBg,
-                  label: '项目地址',
-                  onTap: () => launchUrl(_url),
-                ),
-                SettingRow(
-                  icon: Icons.download_outlined,
-                  iconColor: FileType.IMAGE.fg,
-                  iconBg: FileType.IMAGE.bg,
-                  label: '下载路径',
-                  onTap: _showDownloadPathSheet,
-                ),
-                SettingRow(
-                  icon: Icons.system_update_alt,
-                  iconColor: AppColors.primary,
-                  iconBg: AppColors.primarySoft,
-                  label: '检查更新',
-                  onTap: () =>
-                      UpdateChecker.check(manual: true, context: context),
-                ),
-                SettingRow(
-                  icon: Icons.cleaning_services_outlined,
-                  iconColor: FileType.DOC.fg,
-                  iconBg: FileType.DOC.bg,
-                  label: '清除缓存',
-                  onTap: _clearCache,
-                ),
-              ],
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        // 支持开发者（折叠面板，赞赏码）
-        GroupCard(
-          children: [
-            ExpansionTile(
-              tilePadding: const EdgeInsets.symmetric(horizontal: 14),
-              childrenPadding: EdgeInsets.zero,
-              shape: const Border(),
-              collapsedShape: const Border(),
-              iconColor: AppColors.ink3,
-              collapsedIconColor: AppColors.ink3,
-              leading: _tileIcon(
-                  Icons.favorite, AppColors.danger, AppColors.dangerBg),
-              title: Text(
-                '支持开发者',
-                style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w500,
-                    color: AppColors.ink),
-              ),
-              children: [_buildRewardBody()],
-            ),
-          ],
-        ),
       ],
     );
   }
@@ -433,19 +246,6 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
     await Navigator.push(
       context,
       AppRoute(builder: (_) => AppPageSurface(child: page)),
-    );
-  }
-
-  /// 折叠面板头部彩色小图标
-  Widget _tileIcon(IconData icon, Color color, Color bg) {
-    return Container(
-      width: 34,
-      height: 34,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Icon(icon, size: 18, color: color),
     );
   }
 
@@ -513,89 +313,6 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
         ),
       ),
     );
-  }
-
-  /// 下载路径选择弹窗
-  void _showDownloadPathSheet() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(pagePad),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 6),
-              const SheetHandle(),
-              const SizedBox(height: 16),
-              Text(
-                '下载路径',
-                style: TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.ink,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '选择文件下载后的保存位置',
-                style: TextStyle(fontSize: 12.5, color: AppColors.ink3),
-              ),
-              const SizedBox(height: 14),
-              _DownloadOption(
-                icon: Icons.folder_open,
-                title: '系统下载目录',
-                desc: '文件直接保存至系统默认 Download 文件夹',
-                selected: _downloadMode == 'system',
-                onTap: () {
-                  setState(() => _downloadMode = 'system');
-                  SpUtils.setString('downloadDirMode', 'system');
-                  Navigator.pop(ctx);
-                },
-              ),
-              _DownloadOption(
-                icon: Icons.folder_special,
-                title: '应用专属目录',
-                desc: '自动在手机根目录创建 cloudreve 文件夹存放下载文件',
-                selected: _downloadMode == 'app',
-                onTap: () async {
-                  if (!await _ensureAppDirAccess()) return;
-                  if (!mounted) return;
-                  setState(() => _downloadMode = 'app');
-                  SpUtils.setString('downloadDirMode', 'app');
-                  if (ctx.mounted) Navigator.pop(ctx);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// 应用专属目录：校验 /storage/emulated/0/cloudreve 可访问，未授权时引导
-  Future<bool> _ensureAppDirAccess() async {
-    final res = await _downloadsChannel
-        .invokeMethod<Map<dynamic, dynamic>>('ensureAppDownloadDir');
-    if (res != null && res['ok'] == true) return true;
-    if (res == null || res['needPermission'] != true) return true;
-    if (!mounted) return false;
-    final go = await showAppConfirm(
-      context: context,
-      title: '需要权限',
-      content: '保存到 /storage/emulated/0/cloudreve 需要开启「所有文件访问」权限，是否前往设置开启？',
-      confirmText: '去授权',
-    );
-    if (go) {
-      _downloadsChannel.invokeMethod('openAllFilesAccess');
-      return true;
-    }
-    return false;
   }
 
   /// 退出登录确认
@@ -780,70 +497,3 @@ class _ThemeOption extends StatelessWidget {
   }
 }
 
-/// 下载路径选项行（标题 + 说明 + 选中态）
-class _DownloadOption extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String desc;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _DownloadOption({
-    required this.icon,
-    required this.title,
-    required this.desc,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Row(
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: selected ? AppColors.primarySoft : AppColors.bg,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Icon(
-                icon,
-                size: 22,
-                color: selected ? AppColors.primary : AppColors.ink2,
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w500,
-                      color: selected ? AppColors.primary : AppColors.ink,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    desc,
-                    style: TextStyle(fontSize: 11.5, color: AppColors.ink3),
-                  ),
-                ],
-              ),
-            ),
-            if (selected)
-              Icon(Icons.check_circle, size: 20, color: AppColors.primary),
-          ],
-        ),
-      ),
-    );
-  }
-}
