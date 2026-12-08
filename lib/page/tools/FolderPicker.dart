@@ -3,7 +3,9 @@ import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
+import 'package:cloudpavilion/util/ErrorText.dart';
 
 /// 移动/复制选择结果
 class MovePickResult {
@@ -60,6 +62,8 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
   List<FileItemModel> _folders = [];
   bool _loading = true;
   bool _copy = false;
+  /// 正在新建文件夹，防重复点击
+  bool _creating = false;
 
   @override
   void initState() {
@@ -142,6 +146,65 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
     _load();
   }
 
+  /// 在当前目录里新建一个文件夹，建好后自动进入该目录，
+  /// 这样上传 / 移动 / 解压到这里时不用先建好目录再翻进来。
+  Future<void> _createFolder() async {
+    if (_creating) return;
+    final name = await showAppInput(
+      context: context,
+      title: '新建文件夹',
+      label: '新建文件夹名称',
+    );
+    if (name == null || !mounted) return;
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    setState(() => _creating = true);
+    try {
+      await FileApi.createFolder(_currentUri, trimmed);
+      // 新建后回读一次父目录，用服务端返回的 path 进入，避免自己拼的 URI 与服务端不一致
+      var childUri = _currentUri.endsWith('/')
+          ? '$_currentUri${Uri.encodeComponent(trimmed)}'
+          : '$_currentUri/${Uri.encodeComponent(trimmed)}';
+      var listed = false;
+      String? matched;
+      try {
+        final data = await FileApi.listFiles(_currentUri);
+        listed = true;
+        for (final raw in (data['files'] as List? ?? [])) {
+          if (raw is! Map<String, dynamic>) continue;
+          final f = FileItemModel.fromJson(raw);
+          if (f.isDir && f.name == trimmed) {
+            matched = f.path;
+            break;
+          }
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      // 列表回读成功却找不到同名目录：说明服务端改了名（重名自动加后缀），
+      // 此时不擅自进入，刷新列表让用户自己点。
+      if (listed && matched == null) {
+        setState(() => _creating = false);
+        await _load();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+            .showSnackBar(appSnack('文件夹已创建，请点选进入'));
+        return;
+      }
+      if (matched != null) childUri = matched;
+      setState(() {
+        _creating = false;
+        _crumbs.add((name: trimmed, uri: childUri));
+        _currentUri = childUri;
+      });
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _creating = false);
+      ScaffoldMessenger.of(context).showSnackBar(appSnack(
+          L10n.tp('新建文件夹失败：{0}', [errorText(e, '未知错误')])));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Dialog(
@@ -164,7 +227,7 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
                 _buildModeSwitch(),
               ],
               const SizedBox(height: 14),
-              _buildBreadcrumb(),
+              _buildPathBar(),
               const SizedBox(height: 6),
               SizedBox(
                 height: 260,
@@ -182,6 +245,20 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
                                     style: TextStyle(
                                         fontSize: 13,
                                         color: AppColors.ink3)),
+                                const SizedBox(height: 6),
+                                TextButton.icon(
+                                  onPressed: _creating ? null : _createFolder,
+                                  icon: Icon(Icons.create_new_folder_outlined,
+                                      size: 17, color: AppColors.primary),
+                                  label: const Text('新建文件夹'),
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: AppColors.primary,
+                                    visualDensity: VisualDensity.compact,
+                                    textStyle: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600),
+                                  ),
+                                ),
                               ],
                             ),
                           )
@@ -299,26 +376,76 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
     );
   }
 
-  /// 可点击跳转的面包屑：每个层级可点选返回
-  Widget _buildBreadcrumb() {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          _crumbChip(
-            label: '我的存储',
-            active: _crumbs.isEmpty,
-            onTap: () => _jumpTo(-1),
+  /// 面包屑 + 「新建」按钮：右侧可直接在当前目录建子文件夹
+  Widget _buildPathBar() {
+    return Row(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _crumbChip(
+                  label: '我的存储',
+                  active: _crumbs.isEmpty,
+                  onTap: () => _jumpTo(-1),
+                ),
+                for (var i = 0; i < _crumbs.length; i++) ...[
+                  _crumbArrow(),
+                  _crumbChip(
+                    label: _crumbs[i].name,
+                    active: i == _crumbs.length - 1,
+                    onTap: () => _jumpTo(i),
+                  ),
+                ],
+              ],
+            ),
           ),
-          for (var i = 0; i < _crumbs.length; i++) ...[
-            _crumbArrow(),
-            _crumbChip(
-              label: _crumbs[i].name,
-              active: i == _crumbs.length - 1,
-              onTap: () => _jumpTo(i),
+        ),
+        const SizedBox(width: 8),
+        _newFolderChip(),
+      ],
+    );
+  }
+
+  /// 「新建」小药丸按钮（当前目录下新建，建完自动进入）
+  Widget _newFolderChip() {
+    return GestureDetector(
+      onTap: _creating ? null : _createFolder,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 9),
+        decoration: BoxDecoration(
+          color: AppColors.primarySoft,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_creating)
+              SizedBox(
+                width: 13,
+                height: 13,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  valueColor: AlwaysStoppedAnimation<Color>(AppColors.primary),
+                ),
+              )
+            else
+              Icon(Icons.create_new_folder_outlined,
+                  size: 15, color: AppColors.primary),
+            const SizedBox(width: 4),
+            Text(
+              '新建',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: AppColors.primary,
+              ),
             ),
           ],
-        ],
+        ),
       ),
     );
   }
