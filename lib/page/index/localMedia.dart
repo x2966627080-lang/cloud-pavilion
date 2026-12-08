@@ -773,11 +773,10 @@ class _LocalMediaPageState extends State<LocalMediaPage>
 
   /// 删除选中的本机文件。
   ///
-  /// 顺序固定为「先备份到云端回收站 → 再删手机相册」：
-  /// 备份没成功的项一律不动本地文件，避免照片真的丢了。
-  ///
-  /// 默认静默：没有 App 内确认弹窗，也没有系统「要允许云阁删除这张照片吗」；
-  /// 但**超过 10 MB 的视频**要先连续确认两次，避免误触删掉难重传的大文件。
+  /// 分两种走法：
+  /// * 普通照片 / 小视频：先备份到云端回收站，再删手机相册（删错还能恢复）；
+  /// * **超过 10 MB 的视频**：不上传云端（省流量，也免得云盘里堆一份大文件），
+  ///   直接从手机相册**永久删除**——云端没有副本，所以要先连续确认 3 次。
   Future<void> _deleteSelected() async {
     if (_selected.isEmpty || _deleting) return;
     setState(() => _deleting = true);
@@ -816,62 +815,118 @@ class _LocalMediaPageState extends State<LocalMediaPage>
         return;
       }
 
-      // 大视频（>10 MB）不走「静默一步删除」：这类文件重传一次很费流量和时间，
-      // 误删的代价比照片大得多，所以连着确认两次再动手。
+      // 大视频（>10 MB）不上传云端，删掉就是永久删除，所以连确认 3 次
       const bigVideoBytes = 10 * 1024 * 1024;
-      final bigVideos = items
-          .where((it) =>
-              it.asset.type == AssetType.video && it.size > bigVideoBytes)
-          .toList();
-      if (bigVideos.isNotEmpty) {
-        final totalMb =
-            bigVideos.fold<int>(0, (sum, it) => sum + it.size) ~/ (1024 * 1024);
-        final others = items.length - bigVideos.length;
-        final first = await showAppConfirm(
+      bool isBigVideo(LocalDeleteItem it) =>
+          it.asset.type == AssetType.video && it.size > bigVideoBytes;
+      final purgeItems = items.where(isBigVideo).toList();
+      final backupItems = items.where((it) => !isBigVideo(it)).toList();
+
+      if (purgeItems.isNotEmpty) {
+        final totalMb = purgeItems.fold<int>(0, (s, it) => s + it.size) ~/
+            (1024 * 1024);
+        final others = backupItems.length;
+        final c1 = await showAppConfirm(
           context: context,
           title: '删除大视频',
-          content: '选中的 ${bigVideos.length} 个视频超过 10 MB（共约 $totalMb MB），'
-              '删除后会同时移入云端回收站。'
-              '${others > 0 ? '同批另外 $others 项也会一起删除。' : ''}确定继续吗？',
+          content: '选中的 ${purgeItems.length} 个视频超过 10 MB（共约 $totalMb MB），'
+              '不会备份到云端，删除后就是永久删除。'
+              '${others > 0 ? '同批另外 $others 项会照常备份到云端回收站。' : ''}',
           confirmText: '继续',
         );
-        if (!mounted || !first) return;
-        final second = await showAppConfirm(
+        if (!mounted || !c1) return;
+        final c2 = await showAppConfirm(
           context: context,
           title: '再确认一次',
-          content: '删除后本机和云端都看不到这些视频了，'
-              '只能在云端回收站里恢复（保留 30 天）。确定删除？',
-          confirmText: '确定删除',
+          content: '这些大视频不会上传云端，云端没有任何副本，'
+              '删掉之后找不回来。',
+          confirmText: '我了解',
           danger: true,
         );
-        if (!mounted || !second) return;
+        if (!mounted || !c2) return;
+        final c3 = await showAppConfirm(
+          context: context,
+          title: '最后一次确认',
+          content: '共 ${purgeItems.length} 个视频、约 $totalMb MB，'
+              '将从本机永久删除且无法恢复。确定删除？',
+          confirmText: '永久删除',
+          danger: true,
+        );
+        if (!mounted || !c3) return;
       }
 
       // 没「所有文件访问权限」时系统每次都强弹确认，这里只引导一次
       await _ensureSilentPermission();
       if (!mounted) return;
 
-      final outcome = await showDialog<BackupDeleteOutcome>(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => _BackupDeleteDialog(items: items),
-      );
-      if (!mounted || outcome == null) return;
+      // 累计两类结果，最后合成一个 outcome 统一刷列表 / 提示
+      var backedUp = 0;
+      var backedDeleted = 0;
+      var deletedLocal = 0;
+      final deletedIds = <String>[];
+      final failures = <String>[];
 
+      // 1) 需要留备份的项：上传 → 云端软删除（进回收站）→ 删本地
+      if (backupItems.isNotEmpty) {
+        final r = await showDialog<BackupDeleteOutcome>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => _BackupDeleteDialog(items: backupItems),
+        );
+        if (!mounted) return;
+        if (r == null) return;
+        backedUp += r.backedUp;
+        backedDeleted += r.deletedLocal;
+        deletedLocal += r.deletedLocal;
+        deletedIds.addAll(r.deletedIds);
+        failures.addAll(r.failures);
+      }
+
+      // 2) 大视频：只删手机本地，云端一概不碰
+      if (purgeItems.isNotEmpty) {
+        try {
+          final r =
+              await deleteLocalAssets(purgeItems.map((e) => e.asset).toList());
+          deletedLocal += r.deletedIds.length;
+          deletedIds.addAll(r.deletedIds);
+          if (r.keptIds.isNotEmpty) {
+            final names = purgeItems
+                .where((e) => r.keptIds.contains(e.asset.id))
+                .map((e) => e.name)
+                .join('、');
+            failures.add('$names：没能从手机相册删掉');
+          }
+        } catch (e) {
+          failures.add('大视频删除失败：${errorText(e, '未知错误')}');
+        }
+      }
+
+      final outcome = BackupDeleteOutcome(
+        backedUp: backedUp,
+        deletedLocal: deletedLocal,
+        deletedIds: deletedIds,
+        failures: failures,
+      );
       await _applyDeleteOutcome(outcome, items.map((e) => e.asset).toList());
       if (!mounted) return;
 
       final parts = <String>[];
-      if (outcome.deletedLocal > 0) {
-        parts.add('已删除 ${outcome.deletedLocal} 项（云端回收站可恢复）');
+      if (deletedLocal > 0) {
+        if (purgeItems.isEmpty) {
+          parts.add('已删除 $deletedLocal 项（云端回收站可恢复）');
+        } else if (backupItems.isEmpty) {
+          parts.add('已永久删除 $deletedLocal 项');
+        } else {
+          parts.add('已删除 $deletedLocal 项（大视频为永久删除）');
+        }
       }
-      if (outcome.backedUp > outcome.deletedLocal) {
-        parts.add('${outcome.backedUp - outcome.deletedLocal} 项已备份但本地未删');
+      if (backedUp > backedDeleted) {
+        parts.add('${backedUp - backedDeleted} 项已备份但本地未删');
       }
       if (unreadable > 0) parts.add('$unreadable 项读取失败');
-      if (outcome.hasFailure) parts.add('${outcome.failures.length} 项未完成');
+      if (failures.isNotEmpty) parts.add('${failures.length} 项未完成');
       SmartDialog.showToast(parts.isEmpty ? '没有可删除的项目' : parts.join('，'));
-      if (outcome.hasFailure) _showDeleteFailures(outcome.failures);
+      if (failures.isNotEmpty) _showDeleteFailures(failures);
     } finally {
       if (mounted) setState(() => _deleting = false);
     }
