@@ -244,11 +244,17 @@ class FileApi {
     invalidateListCache();
   }
 
-  /// 新建文件夹
-  static Future<void> createFolder(String parentUri, String name) async {
+  /// 新建文件夹。
+  ///
+  /// [errOnConflict] 为 true 时，同名已存在会让服务端**报错**；
+  /// 为 false（默认）时 Cloudreve 会**自动改名**成「名字 (2)」——
+  /// 这正是「每删一次相册就多出一个相册备份文件夹」的根源，
+  /// 所以凡是不想产生重复目录的地方都必须传 true。
+  static Future<void> createFolder(String parentUri, String name,
+      {bool errOnConflict = false}) async {
     final uri =
         parentUri.endsWith('/') ? '$parentUri$name' : '$parentUri/$name';
-    await createFile(uri, 'folder');
+    await createFile(uri, 'folder', errOnConflict: errOnConflict);
   }
 
   /// 重命名
