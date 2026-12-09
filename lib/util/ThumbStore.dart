@@ -85,8 +85,10 @@ class _ThumbEntry {
 
   Timer? _retryTimer;
 
-  /// 超过这个时间还没结果，就认定这次请求废了，重开一条
-  static const Duration _stale = Duration(seconds: 20);
+  /// 超过这个时间还没结果，才认定这次请求真的卡死了、重开一条。
+  /// 必须明显大于链路自身的超时（直链接口最长 60 秒），否则扫描会误判
+  /// 「正在跑」为「卡住了」，白开一条并行链。
+  static const Duration _stale = Duration(seconds: 95);
 
   bool get _running => _startedAt != null;
 
@@ -111,10 +113,12 @@ class _ThumbEntry {
   // ---- 普通文件：字节 ----
 
   Future<void> _loadFile({bool force = false}) async {
+    var reason = '缩略图获取失败';
     try {
       final b = await ThumbLoader.load(
         uri,
         force: force,
+        onFail: (r) => reason = r,
         onProgress: (got, total) {
           final cur = state.value;
           if (cur.done || !cur.loading) return;
@@ -126,7 +130,10 @@ class _ThumbEntry {
           if (p >= 0 && (p - cur.progress).abs() < 0.02) return;
           state.value = cur.copyWith(progress: p, loading: true);
         },
-      ).timeout(const Duration(seconds: 18), onTimeout: () => null);
+      ).timeout(const Duration(seconds: 75), onTimeout: () {
+        reason = '超时';
+        return null;
+      });
 
       if (b != null && b.isNotEmpty) {
         _tries = 0;
@@ -137,26 +144,61 @@ class _ThumbEntry {
       }
       // 拿不到：丢掉在途登记，避免这条「死链」把后续请求都拖住
       ThumbLoader.abandon(uri);
-      _fail();
+      _fail(reason);
     } catch (e) {
       ThumbLoader.abandon(uri);
       _fail(ThumbDiag.reasonOf(e));
     }
   }
 
-  void _fail([String reason = '缩略图获取失败']) {
+  /// 失败处理。
+  ///
+  /// 关键点：**失败不立刻认输**。实测「用户退出重进一次就瞬间出来」，说明
+  /// 重试几乎必然成功（服务端刚转好、直链刚刷新、网络刚恢复）。所以：
+  /// - 还能重试时，进度线**继续走**（不让格子看起来像死了），悄悄重排；
+  /// - 只有确定性的失败（服务端明确说没有缩略图 / 4xx）才立刻定格成图标；
+  /// - 重试用尽才登记到「N 张缩略图未加载」。
+  void _fail(String reason) {
     final cur = state.value;
     if (cur.done) return;
+    final terminal = _isTerminal(reason);
+    if (!terminal && _tries < _retryDelays.length) {
+      // 保持 loading、进度回到不确定态：用户看到的是「还在转」而不是「没了」
+      state.value = cur.copyWith(loading: true, progress: -1);
+      _scheduleRetry();
+      return;
+    }
     state.value = cur.copyWith(loading: false);
     ThumbDiag.fail(uri, reason);
-    _scheduleRetry();
+  }
+
+  /// 重试间隔：第一次很快（0.6 秒）—— 服务端往往刚好在这一刻转完，
+  /// 这也是「手动重进就秒开」的自动化版本。
+  static const List<Duration> _retryDelays = [
+    Duration(milliseconds: 600),
+    Duration(seconds: 2),
+    Duration(seconds: 6),
+    Duration(seconds: 15),
+  ];
+
+  /// 确定性失败：重试也不会变好，别把请求当饭吃
+  static bool _isTerminal(String reason) {
+    if (reason.contains('没有给出缩略图')) return true;
+    if (reason.contains('不是图片') || reason.contains('空文件')) return true;
+    final m = RegExp(r'HTTP (\d{3})').firstMatch(reason);
+    if (m != null) {
+      final code = int.tryParse(m.group(1)!) ?? 0;
+      if (code >= 400 && code < 500 && code != 408 && code != 429) return true;
+    }
+    return false;
   }
 
   void _scheduleRetry() {
-    if (_tries >= 2) return;
+    if (_tries >= _retryDelays.length) return;
+    final delay = _retryDelays[_tries];
     _tries++;
     _retryTimer?.cancel();
-    _retryTimer = Timer(Duration(seconds: _tries == 1 ? 4 : 12), () {
+    _retryTimer = Timer(delay, () {
       if (state.value.done) return;
       _run(force: true);
     });

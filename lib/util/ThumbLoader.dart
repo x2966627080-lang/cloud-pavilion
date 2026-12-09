@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cloudpavilion/api/FileApi.dart';
+import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/util/AsyncGate.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
 
@@ -29,7 +30,7 @@ class ThumbLoader {
   ///
   /// 排队上限也收紧到 8 秒：等太久不如早点失败、交给下一轮重试。
   static final AsyncGate _gate =
-      AsyncGate(10, queueTimeout: const Duration(seconds: 8));
+      AsyncGate(10, queueTimeout: const Duration(seconds: 30));
 
   /// 内存缓存（插入序 = LRU 近似），按总字节数封顶
   static final Map<String, Uint8List> _mem = {};
@@ -67,6 +68,7 @@ class ThumbLoader {
   static Future<Uint8List?> load(
     String uri, {
     void Function(int received, int? total)? onProgress,
+    void Function(String reason)? onFail,
     bool force = false,
   }) {
     if (uri.isEmpty) return Future.value(null);
@@ -88,8 +90,11 @@ class ThumbLoader {
     // 否则后面每一次请求都会拿到这个已经死掉的 Future，这个 URI 就永久卡住
     // （「退出重进也不行」的那种）。
     f = _gate
-        .run(() => _fetch(uri, onProgress))
-        .timeout(const Duration(seconds: 25), onTimeout: () => null)
+        .run(() => _fetch(uri, onProgress, onFail))
+        .timeout(const Duration(seconds: 80), onTimeout: () {
+      onFail?.call('超时');
+      return null;
+    })
         .catchError((Object _) => null)
         .whenComplete(() => _inflight.remove(uri));
     _inflight[uri] = f;
@@ -100,6 +105,7 @@ class ThumbLoader {
   static Future<Uint8List?> _fetch(
     String uri,
     void Function(int received, int? total)? onProgress,
+    void Function(String reason)? onFail,
   ) async {
     final key = 'thumb:$uri';
 
@@ -118,14 +124,18 @@ class ThumbLoader {
       }
     } catch (_) {}
 
-    // 2) 取直链
+    // 2) 取直链（服务端可能正在现场转码，最长等 60 秒）
     String? url;
     try {
       url = await FileApi.getThumbnailUrl(uri);
-    } catch (_) {
+    } catch (e) {
+      onFail?.call(_reasonOf(e, '取缩略图失败'));
       url = null;
     }
-    if (url == null || url.isEmpty) return null;
+    if (url == null || url.isEmpty) {
+      onFail?.call('服务端没有给出缩略图');
+      return null;
+    }
 
     // 3) 下载
     try {
@@ -135,7 +145,10 @@ class ThumbLoader {
         onProgress: (got, total) => onProgress?.call(got, total),
       );
       final b = await _read(file);
-      if (b == null || b.isEmpty) return null;
+      if (b == null || b.isEmpty) {
+        onFail?.call('读到的是空文件');
+        return null;
+      }
       _put(uri, b);
       onProgress?.call(b.length, b.length);
       return b;
@@ -145,14 +158,32 @@ class ThumbLoader {
         try {
           await FileApi.invalidateThumbUrl(uri);
         } catch (_) {}
+        onFail?.call('直链过期');
+      } else {
+        onFail?.call('下载失败 HTTP ${e.statusCode}');
       }
       try {
         await ImageDiskCache.remove(url, key: key);
       } catch (_) {}
       return null;
-    } catch (_) {
+    } catch (e) {
+      onFail?.call(_reasonOf(e, '下载失败'));
       return null;
     }
+  }
+
+  /// 把异常翻成一句能看的原因（也用于决定要不要继续重试）
+  static String _reasonOf(Object e, String fallback) {
+    // 业务码失败（服务端明确说「这个文件没有缩略图」）要能识别成确定性失败，
+    // 否则会白白重试四轮
+    if (e is BusinessException) return 'HTTP ${e.code}';
+    final s = e.toString();
+    if (s.contains('TimeoutException') || s.contains('超时')) return '超时';
+    if (s.contains('不是图片')) return '返回的不是图片';
+    if (s.contains('空文件')) return '空文件';
+    final m = RegExp(r'HTTP (\d{3})').firstMatch(s);
+    if (m != null) return '${fallback} HTTP ${m.group(1)}';
+    return fallback;
   }
 
   static Future<Uint8List?> _read(File f) async {

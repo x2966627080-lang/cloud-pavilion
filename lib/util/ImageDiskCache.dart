@@ -39,8 +39,8 @@ class ImageDiskCache {
 
   /// 单张图片的整体下载上限（建连 + 首字节 + 读完）；超时即中止连接
   static const Duration _connectTimeout = Duration(seconds: 12);
-  static const Duration _responseTimeout = Duration(seconds: 15);
-  static const Duration _bodyTimeout = Duration(seconds: 20);
+  static const Duration _responseTimeout = Duration(seconds: 45);
+  static const Duration _bodyTimeout = Duration(seconds: 45);
 
   /// 缓存目录：**缓存的是 Future 而不是结果**。
   ///

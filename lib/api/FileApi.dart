@@ -316,11 +316,16 @@ class FileApi {
   ///
   /// 现在与网页端对齐：同时放 10 个，不做匀速间隔。直链接口本身很轻
   /// （命中缓存时 20ms 级），真正的重活在后面拉图那一步。
-  static final AsyncGate _thumbGate = AsyncGate(10);
+  static final AsyncGate _thumbGate =
+      AsyncGate(12, queueTimeout: const Duration(seconds: 60));
 
   /// 缩略图接口自身的超时：服务端现场转码偶发卡住，默认 60 秒会把闸门名额
   /// 占死一分钟，后面的图全部排队失败。这里收紧到 15 秒，卡住就放弃重试。
-  static const Duration _thumbTimeout = Duration(seconds: 15);
+  /// 缩略图接口是**服务端现场转码**（尤其大图 / 非常见格式），第一次访问
+  /// 某个目录时服务端要一张张生成，15 秒根本不够 —— 客户端先放弃，用户再进
+  /// 一次却「瞬间」出来，因为那时服务端已经转好并缓存了。这里放宽到 60 秒：
+  /// 界面上有进度线在走，等得住；提前放弃只会白白制造一次失败。
+  static const Duration _thumbTimeout = Duration(seconds: 60);
 
   /// 缩略图直链的复用期。
   ///
