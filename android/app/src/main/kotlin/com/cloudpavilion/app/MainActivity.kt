@@ -35,7 +35,6 @@ class MainActivity : FlutterFragmentActivity() {
     private val downloadFgChannelName = "cloudreve/download_fg"
     private val shareChannelName = "cloudreve/share"
     private val mediaChannelName = "cloudpavilion/media"
-    private val pdfChannelName = "cloudpavilion/pdf"
     private val notificationPermReqCode = 2001
 
     /// 系统「分享到云阁」通道：Dart 侧挂在 cloudreve/share 上
@@ -177,56 +176,6 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     "stop" -> {
                         DownloadForegroundService.stop(this)
-                        result.success(null)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
-        // PDF 预览通道：系统 PdfRenderer 逐页渲染成 JPEG，Dart 侧按页懒加载
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, pdfChannelName)
-            .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "open" -> {
-                        val path = call.argument<String>("path") ?: ""
-                        PdfBridge.execute {
-                            try {
-                                val pages = PdfBridge.pageCount(path)
-                                mainHandler.post {
-                                    result.success(mapOf("pages" to pages))
-                                }
-                            } catch (e: Exception) {
-                                mainHandler.post {
-                                    result.error(
-                                        "PDF_OPEN_FAILED",
-                                        e.message ?: "无法打开该 PDF",
-                                        null
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    "render" -> {
-                        val path = call.argument<String>("path") ?: ""
-                        val page = call.argument<Int>("page") ?: 0
-                        val width = call.argument<Int>("width") ?: 1080
-                        PdfBridge.execute {
-                            try {
-                                val bytes = PdfBridge.render(path, page, width)
-                                mainHandler.post { result.success(bytes) }
-                            } catch (e: Exception) {
-                                mainHandler.post {
-                                    result.error(
-                                        "PDF_RENDER_FAILED",
-                                        e.message ?: "渲染失败",
-                                        null
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    "close" -> {
-                        val path = call.argument<String>("path") ?: ""
-                        PdfBridge.close(path)
                         result.success(null)
                     }
                     else -> result.notImplemented()

@@ -16,7 +16,7 @@ publish_to: "none" # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.5.42+43
+version: 1.5.43+44
 
 environment:
   sdk: ">=3.2.0-134.0.dev <4.0.0"
@@ -57,10 +57,13 @@ dependencies:
   # 打开外链（项目地址等）
   url_launcher: ^6.0.10
   # 读取当前应用版本号（更新检查用）
-  package_info_plus: ^7.0.0
+  # 8.x 起依赖 web ^1.1，与 pdfx 的新版本才能共存（7.x 会把 web 卡在 0.6）
+  package_info_plus: ^8.3.1
   # 网络类型监听（WiFi / 移动数据，用于省流策略）
   connectivity_plus: ^6.0.0
   photo_manager: ^3.12.0
+  # PDF 阅读（Android 用系统 PdfRenderer，自带双指缩放 / 连续滚动 / 翻页定位）
+  pdfx: ^2.11.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

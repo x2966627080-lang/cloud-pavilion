@@ -292,6 +292,15 @@ class L10n {
     '选择照片': 'Select photos',
     '已选择': 'selected',
 
+    // ===== PDF =====
+    'PDF 打不开': "Can't open this PDF",
+    '正在打开 PDF…': 'Opening PDF…',
+    '正在下载 PDF… {0}%': 'Downloading PDF… {0}%',
+    '这个 PDF 没有可显示的页面': 'This PDF has no displayable pages',
+    '跳到指定页': 'Go to page',
+    '跳转': 'Go',
+    '重试': 'Retry',
+
     // ===== 提示句 =====
     '这张图读不出来，换一张试试': "Can't load this image, try another",
     '网络好像不太顺畅': 'Network seems unstable',

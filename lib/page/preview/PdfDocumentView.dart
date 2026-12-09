@@ -1,15 +1,18 @@
 import 'package:flutter/material.dart' hide Text;
-import 'package:flutter/services.dart';
+import 'package:pdfx/pdfx.dart';
 
 import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
+import 'package:cloudpavilion/config/AppWidgets.dart';
+import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/util/PdfService.dart';
 
-/// PDF 阅读视图：竖排连续滚动，页面按需渲染（只画可见的几页）。
+/// PDF 阅读视图（基于 pdfx）。
 ///
-/// 数据流：云端文件 → 本地缓存 → 系统 PdfRenderer 转 JPEG → 这里显示。
-/// 单页宽度按屏幕宽 × 设备像素比取（限制在 1200~1800 之间，兼顾清晰度与内存）。
+/// 体验对齐常见的阅读器：竖向连续翻页、双指缩放、拖动查看细节，
+/// 右上角常驻页码，点一下可以跳到指定页。
+/// 云端文件先下载到本地缓存，再交给 pdfx 打开。
 class PdfDocumentView extends StatefulWidget {
   final FileItemModel item;
 
@@ -20,16 +23,13 @@ class PdfDocumentView extends StatefulWidget {
 }
 
 class _PdfDocumentViewState extends State<PdfDocumentView> {
-  String? _path;
   String? _error;
-  int _pages = 0;
   /// 下载进度（0~1），下载期间显示，避免大文档看起来没反应
   double _progress = 0;
-  /// 首屏兜底纵横比（A4 比例），拿到真实页面后以图片实际比例为准
-  static const double _fallbackAspect = 1.414;
-
-  /// 每页渲染任务的缓存：滚动回去不重复渲染
-  final Map<int, Future<Uint8List?>> _jobs = {};
+  PdfControllerPinch? _controller;
+  PdfDocument? _doc;
+  int _page = 1;
+  int _pages = 0;
 
   @override
   void initState() {
@@ -39,17 +39,29 @@ class _PdfDocumentViewState extends State<PdfDocumentView> {
 
   @override
   void dispose() {
-    final path = _path;
-    if (path != null) PdfService.close(path);
+    _release();
     super.dispose();
   }
 
+  /// 释放上一次打开的文档（重试时也走这里）
+  void _release() {
+    try {
+      _controller?.dispose();
+    } catch (_) {}
+    try {
+      _doc?.close();
+    } catch (_) {}
+    _controller = null;
+    _doc = null;
+  }
+
   Future<void> _prepare() async {
+    _release();
     setState(() {
       _error = null;
-      _pages = 0;
       _progress = 0;
-      _jobs.clear();
+      _pages = 0;
+      _page = 1;
     });
     try {
       final path = await PdfService.ensureLocal(
@@ -61,12 +73,22 @@ class _PdfDocumentViewState extends State<PdfDocumentView> {
         },
       );
       if (!mounted) return;
-      final pages = await PdfService.pageCount(path);
-      if (!mounted) return;
-      if (pages <= 0) throw Exception('这个 PDF 没有可显示的页面');
+      final doc = await PdfDocument.openFile(path);
+      if (!mounted) {
+        doc.close();
+        return;
+      }
+      if (doc.pagesCount <= 0) {
+        doc.close();
+        throw Exception('这个 PDF 没有可显示的页面');
+      }
+      _doc = doc;
+      _controller = PdfControllerPinch(
+        document: Future<PdfDocument>.value(doc),
+        initialPage: 1,
+      );
       setState(() {
-        _path = path;
-        _pages = pages;
+        _pages = doc.pagesCount;
         _progress = 1;
       });
     } catch (e) {
@@ -76,37 +98,113 @@ class _PdfDocumentViewState extends State<PdfDocumentView> {
   }
 
   String _readable(Object e) {
-    if (e is PlatformException) {
-      final msg = e.message;
-      if (msg != null && msg.isNotEmpty) return msg;
-    }
     final s = e.toString();
-    return s.replaceFirst('Exception: ', '');
+    return s.replaceFirst('Exception: ', '').replaceFirst('PdfxException: ', '');
   }
 
   @override
   Widget build(BuildContext context) {
     if (_error != null) return _buildError();
-    if (_path == null || _pages == 0) return _buildLoading();
+    final controller = _controller;
+    if (controller == null) return _buildLoading();
 
-    final media = MediaQuery.of(context);
-    // 渲染宽度：屏幕宽 × 像素比，夹在 1200~1800 之间
-    final px = (media.size.width * media.devicePixelRatio)
-        .clamp(1200.0, 1800.0)
-        .toInt();
-
-    return ListView.builder(
-      padding: EdgeInsets.zero,
-      physics: const AlwaysScrollableScrollPhysics(),
-      // 上下各留一屏的缓存，快速滑动时不至于白页
-      cacheExtent: 1400,
-      itemCount: _pages,
-      itemBuilder: (context, i) => _buildPage(i, px),
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: PdfViewPinch(
+            controller: controller,
+            padding: 10,
+            minScale: 1,
+            maxScale: 6,
+            backgroundDecoration: BoxDecoration(
+              color: Colors.white,
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.18),
+                  blurRadius: 8,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            onPageChanged: (p) {
+              if (!mounted || p == _page) return;
+              setState(() => _page = p);
+            },
+            builders: PdfViewPinchBuilders<DefaultBuilderOptions>(
+              options: const DefaultBuilderOptions(),
+              documentLoaderBuilder: (_) => _buildLoading(compact: true),
+              pageLoaderBuilder: (_) => const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+              errorBuilder: (_, error) => Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(
+                    '${L10n.t('PDF 打不开')}\n${_readable(error)}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12.5, color: AppColors.ink3),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        _buildPageChip(),
+      ],
     );
   }
 
-  Widget _buildLoading() {
+  /// 右上角页码：点一下跳转到指定页
+  Widget _buildPageChip() {
+    if (_pages <= 1) return const SizedBox.shrink();
+    return Positioned(
+      top: 0,
+      right: 0,
+      child: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.only(top: kToolbarHeight + 6, right: 12),
+          child: Material(
+            color: Colors.black.withValues(alpha: 0.55),
+            borderRadius: BorderRadius.circular(20),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: _jumpToPage,
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                child: Text(
+                  '$_page / $_pages',
+                  style: const TextStyle(fontSize: 12.5, color: Colors.white),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _jumpToPage() async {
+    final input = await showAppInput(
+      context: context,
+      title: '跳到指定页',
+      hint: '1 - $_pages',
+      initial: '$_page',
+      confirmText: '跳转',
+    );
+    if (input == null || !mounted) return;
+    final n = int.tryParse(input.trim());
+    if (n == null) return;
+    _controller?.jumpToPage(n.clamp(1, _pages));
+  }
+
+  Widget _buildLoading({bool compact = false}) {
     final p = _progress;
+    final downloading = p > 0 && p < 1;
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -117,16 +215,19 @@ class _PdfDocumentViewState extends State<PdfDocumentView> {
             child: CircularProgressIndicator(
               strokeWidth: 2.4,
               color: AppColors.primary,
-              value: p > 0 && p < 1 ? p : null,
+              value: downloading ? p : null,
             ),
           ),
-          const SizedBox(height: 12),
-          Text(
-            p > 0 && p < 1
-                ? '正在下载 PDF… ${(p * 100).toStringAsFixed(0)}%'
-                : '正在打开 PDF…',
-            style: TextStyle(fontSize: 13, color: AppColors.ink3),
-          ),
+          if (!compact) ...[
+            const SizedBox(height: 12),
+            Text(
+              downloading
+                  ? L10n.t('正在下载 PDF… {0}%')
+                      .replaceFirst('{0}', (p * 100).toStringAsFixed(0))
+                  : '正在打开 PDF…',
+              style: TextStyle(fontSize: 13, color: AppColors.ink3),
+            ),
+          ],
         ],
       ),
     );
@@ -164,49 +265,6 @@ class _PdfDocumentViewState extends State<PdfDocumentView> {
             ),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _buildPage(int index, int px) {
-    final job = _jobs.putIfAbsent(
-        index, () => PdfService.render(_path!, index, px));
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: FutureBuilder<Uint8List?>(
-        future: job,
-        builder: (context, snap) {
-          final bytes = snap.data;
-          if (bytes == null || bytes.isEmpty) {
-            if (snap.connectionState == ConnectionState.done) {
-              return AspectRatio(
-                aspectRatio: 1 / _fallbackAspect,
-                child: Center(
-                  child: Text('第 ${index + 1} 页渲染失败',
-                      style:
-                          TextStyle(fontSize: 12.5, color: AppColors.ink3)),
-                ),
-              );
-            }
-            return AspectRatio(
-              aspectRatio: 1 / _fallbackAspect,
-              child: const Center(
-                child: SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              ),
-            );
-          }
-          return Image.memory(
-            bytes,
-            fit: BoxFit.fitWidth,
-            width: double.infinity,
-            gaplessPlayback: true,
-            filterQuality: FilterQuality.medium,
-          );
-        },
       ),
     );
   }

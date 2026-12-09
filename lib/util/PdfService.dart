@@ -1,28 +1,30 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:cloudpavilion/api/FileApi.dart';
 
-/// PDF 预览支持。
+/// PDF 本地缓存。
 ///
-/// 预览走的是「先下载到本地缓存 → 交给系统自带 PdfRenderer 逐页转图像」，
-/// 不走第三方 PDF 库：省 APK 体积，字体 / 加密 / 页面尺寸与系统阅读器一致。
-///
-/// 页面图像按需渲染（只渲染当前可见的几页），大文档也不会一次性吃掉内存。
+/// 云端文件必须先落到本地文件，才能交给 pdfx 打开（它要一个真实的文件路径，
+/// 不支持直接给 URL）。所以这里只负责「下载 / 复用缓存」，
+/// 渲染与手势由 [PdfDocumentView] + pdfx 完成。
 class PdfService {
   PdfService._();
 
-  static const MethodChannel _ch = MethodChannel('cloudpavilion/pdf');
   static final Dio _dio = Dio();
 
-  /// `uri|name` → 本地缓存路径
+  /// uri|name → 本地缓存路径
   static final Map<String, String> _paths = {};
 
-  /// 正在下载的 key，避免同一个文件被并发下载多份
-  static final Set<String> _downloading = {};
+  /// 正在下载的同一文件，共用一次下载任务（避免并发下多份）
+  static final Map<String, Future<String>> _pending = {};
+
+  /// 缓存保留天数，超期的在下次打开 PDF 时清掉
+  static const int _keepDays = 3;
+
+  static bool _cleaned = false;
 
   /// 取（必要时先下载）本地 PDF 路径
   ///
@@ -31,81 +33,72 @@ class PdfService {
     String uri,
     String name, {
     void Function(double progress)? onProgress,
-  }) async {
+  }) {
     final key = '$uri|$name';
     final cached = _paths[key];
-    if (cached != null && File(cached).existsSync()) return cached;
+    if (cached != null && File(cached).existsSync()) return Future.value(cached);
+    return _pending.putIfAbsent(
+      key,
+      () => _download(key, uri, onProgress)
+          .whenComplete(() => _pending.remove(key)),
+    );
+  }
 
-    // 同一文件已经被另一个页面 / 上一帧触发下载：等它下完复用结果
-    if (_downloading.contains(key)) {
-      for (var i = 0; i < 1200; i++) {
-        await Future.delayed(const Duration(milliseconds: 100));
-        final p = _paths[key];
-        if (p != null && File(p).existsSync()) return p;
-        if (!_downloading.contains(key)) break;
-      }
+  static Future<String> _download(
+    String key,
+    String uri,
+    void Function(double progress)? onProgress,
+  ) async {
+    final dir = Directory('${(await getTemporaryDirectory()).path}/pdf_cache');
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    if (!_cleaned) {
+      _cleaned = true;
+      _cleanOld(dir);
     }
 
-    _downloading.add(key);
-    final dir = Directory('${(await getTemporaryDirectory()).path}/pdf_cache');
     final path = '${dir.path}/${_fnv(key)}.pdf';
+    final file = File(path);
+    // 之前下过一半的文件（进程被杀等）不能当缓存用，删掉重下
+    if (file.existsSync() && file.lengthSync() > 0) {
+      _paths[key] = path;
+      onProgress?.call(1);
+      return path;
+    }
     try {
-      if (!dir.existsSync()) dir.createSync(recursive: true);
-      final file = File(path);
-      if (!file.existsSync() || file.lengthSync() == 0) {
-        final url = await FileApi.getDownloadUrl(uri, download: false);
-        await _dio.download(
-          url,
-          path,
-          deleteOnError: true,
-          onReceiveProgress: (received, total) {
-            if (total > 0) onProgress?.call(received / total);
-          },
-        );
-        if (File(path).lengthSync() == 0) {
-          throw Exception('下载到的文件是空的');
-        }
+      final url = await FileApi.getDownloadUrl(uri, download: false);
+      await _dio.download(
+        url,
+        path,
+        deleteOnError: true,
+        onReceiveProgress: (received, total) {
+          if (total > 0) onProgress?.call(received / total);
+        },
+      );
+      if (!File(path).existsSync() || File(path).lengthSync() == 0) {
+        throw Exception('下载到的文件是空的');
       }
       _paths[key] = path;
       return path;
     } catch (e) {
       // 半截文件不能留，否则下次会当成缓存直接打开失败
       try {
-        final f = File(path);
-        if (f.existsSync()) f.deleteSync();
+        if (file.existsSync()) file.deleteSync();
       } catch (_) {}
       rethrow;
-    } finally {
-      _downloading.remove(key);
     }
   }
 
-  /// 打开并取总页数（原生侧会缓存 PdfRenderer）
-  static Future<int> pageCount(String path) async {
-    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
-        'open', <String, dynamic>{'path': path});
-    return (res?['pages'] as num?)?.toInt() ?? 0;
-  }
-
-  /// 渲染第 [page] 页为 JPEG（宽度约 [width] 像素）
-  static Future<Uint8List?> render(String path, int page, int width) async {
+  /// 清掉放太久的 PDF，免得一遍遍打开把临时目录塞满
+  static void _cleanOld(Directory dir) {
     try {
-      return await _ch.invokeMethod<Uint8List>('render', <String, dynamic>{
-        'path': path,
-        'page': page,
-        'width': width,
-      });
-    } on PlatformException {
-      return null;
-    } on MissingPluginException {
-      return null;
-    }
-  }
-
-  /// 释放原生侧持有的文件句柄
-  static Future<void> close(String path) async {
-    try {
-      await _ch.invokeMethod('close', <String, dynamic>{'path': path});
+      final deadline =
+          DateTime.now().subtract(const Duration(days: _keepDays));
+      for (final e in dir.listSync()) {
+        if (e is! File) continue;
+        try {
+          if (e.statSync().modified.isBefore(deadline)) e.deleteSync();
+        } catch (_) {}
+      }
     } catch (_) {}
   }
 
