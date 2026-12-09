@@ -27,6 +27,7 @@ import '../../util/CategoryFilter.dart';
 import '../../util/AppRoute.dart';
 import '../../util/DownloadManager.dart';
 import '../../util/ErrorText.dart';
+import '../../util/FolderPreview.dart';
 import '../../util/SpUtils.dart';
 import '../../util/ThumbDiag.dart';
 import '../../util/UploadManager.dart';
@@ -53,6 +54,8 @@ class _IndexState extends State<Index>
   bool _isGridView = false;
   // 画廊模式（纯缩略图墙，全局共用）
   bool _isGallery = false;
+  // 网格图标边长（滑块调节，全局共用）
+  double _tileExtent = 96;
   String _orderBy = '';
   String _orderDirection = '';
   // 文件夹导航栈（用于面包屑与返回上级）
@@ -84,6 +87,30 @@ class _IndexState extends State<Index>
   _View get _currentView {
     if (_isGallery) return _View.gallery;
     return _isGridView ? _View.grid : _View.list;
+  }
+
+  /// 网格列数：按「目标边长」算，滑块一改立刻重排
+  int get _gridCount {
+    final w = MediaQuery.sizeOf(context).width - pagePad * 2;
+    if (w <= 0) return 3;
+    return (w / (_tileExtent + 12)).floor().clamp(2, 8);
+  }
+
+  /// 格子宽高比：上半是方图，下半留给两行文件名
+  double get _gridRatio {
+    final w = MediaQuery.sizeOf(context).width - pagePad * 2;
+    if (w <= 0) return 0.74;
+    final cw = (w - 12 * (_gridCount - 1)) / _gridCount;
+    // 方图（cw-8）+ 6 间距 + 两行 12sp 文件名 + 上下 6 内边距
+    return (cw / (cw + 48)).clamp(0.5, 0.95);
+  }
+
+  /// 网格里图片的边长（格子宽度去掉左右各 4 的内边距）
+  double get _thumbSide {
+    final w = MediaQuery.sizeOf(context).width - pagePad * 2;
+    if (w <= 0) return 88;
+    final cw = (w - 12 * (_gridCount - 1)) / _gridCount;
+    return (cw - 8).clamp(40.0, 200.0).toDouble();
   }
 
   /// 视图切换图标：显示「下一档」的图标（列表→网格→画廊→列表）
@@ -149,14 +176,14 @@ class _IndexState extends State<Index>
 
   /// 恢复全局视图模式（列表 / 网格 / 画廊）
   Future<void> _loadGridView() async {
-    final values = await Future.wait([
-      SpUtils.getBool('gridView'),
-      SpUtils.getBool('galleryView'),
-    ]);
+    final grid = await SpUtils.getBool('gridView');
+    final gallery = await SpUtils.getBool('galleryView');
+    final extent = await SpUtils.getDouble('gridTileExtent', 96);
     if (!mounted) return;
     setState(() {
-      if (values[0] != _isGridView) _isGridView = values[0];
-      if (values[1] != _isGallery) _isGallery = values[1];
+      if (grid != _isGridView) _isGridView = grid;
+      if (gallery != _isGallery) _isGallery = gallery;
+      _tileExtent = extent.clamp(62.0, 160.0);
     });
   }
 
@@ -300,11 +327,11 @@ class _IndexState extends State<Index>
                           pagePad, 6, pagePad, 16),
                       sliver: SliverGrid(
                         gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 3,
+                            SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: _gridCount,
                           mainAxisSpacing: 14,
                           crossAxisSpacing: 12,
-                          childAspectRatio: 0.82,
+                          childAspectRatio: _gridRatio,
                         ),
                         delegate: SliverChildBuilderDelegate(
                           _buildGridItem,
@@ -494,6 +521,13 @@ class _IndexState extends State<Index>
                 IconTile(
                   icon: _viewIcon,
                   onTap: _cycleView,
+                ),
+              ),
+              // 显示方式 / 图标大小（滑块）
+              _headerAction(
+                IconTile(
+                  icon: Icons.tune,
+                  onTap: _openViewSheet,
                 ),
               ),
               // 回收站入口（原三点菜单功能已分散到排序胶囊 / 悬浮按钮）
@@ -711,6 +745,11 @@ class _IndexState extends State<Index>
     final parent =
         _folderStack.length > 1 ? _folderStack[_folderStack.length - 2] : null;
     final menu = parent == null ? FileApi.myRootUri : parent.path;
+    // 从某个文件夹退出来：它的「里面有什么」可能已经变了（上传/删除/新建），
+    // 父目录里那个格子要重取一次预览
+    if (_folderStack.isNotEmpty) {
+      FolderPreview.invalidate(_folderStack.last.path);
+    }
     _changeDir(menu, dir: -1, apply: () => _folderStack.removeLast());
   }
 
@@ -908,6 +947,143 @@ class _IndexState extends State<Index>
         // 列表 → 网格
         _setGridView(true);
     }
+  }
+
+  /// 直接切到某个视图（底部「显示方式」里的三个选项）
+  void _switchTo(_View v) {
+    setState(() {
+      _isGallery = v == _View.gallery;
+      _isGridView = v != _View.list;
+    });
+    SpUtils.setBool('galleryView', v == _View.gallery);
+    SpUtils.setBool('gridView', v != _View.list);
+  }
+
+  /// 视图与图标大小设置面板：
+  /// 列表 / 网格 / 画廊三选一，网格和画廊下可以用滑块调图标大小。
+  void _openViewSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheet) {
+            final big = _isGridView || _isGallery;
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '显示方式',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        _viewChip(setSheet, _View.list,
+                            Icons.view_list_outlined, '列表'),
+                        const SizedBox(width: 10),
+                        _viewChip(
+                            setSheet, _View.grid, Icons.grid_view_outlined, '网格'),
+                        const SizedBox(width: 10),
+                        _viewChip(setSheet, _View.gallery,
+                            Icons.photo_library_outlined, '画廊'),
+                      ],
+                    ),
+                    if (big) ...[
+                      const SizedBox(height: 18),
+                      Row(
+                        children: [
+                          Text('图标大小',
+                              style: TextStyle(
+                                  fontSize: 13, color: AppColors.ink2)),
+                          const Spacer(),
+                          Text('${_tileExtent.round()}',
+                              style: TextStyle(
+                                  fontSize: 13, color: AppColors.ink3)),
+                        ],
+                      ),
+                      SliderTheme(
+                        data: SliderTheme.of(ctx).copyWith(
+                          trackHeight: 3,
+                          overlayShape:
+                              const RoundSliderOverlayShape(overlayRadius: 14),
+                        ),
+                        child: Slider(
+                          value: _tileExtent.clamp(62.0, 160.0),
+                          min: 62,
+                          max: 160,
+                          divisions: 14,
+                          activeColor: AppColors.primary,
+                          onChanged: (v) {
+                            setState(() => _tileExtent = v);
+                            setSheet(() {});
+                            SpUtils.setDouble('gridTileExtent', v);
+                          },
+                        ),
+                      ),
+                      Text(
+                        '图标越大，一屏显示得越少；文件夹图标里会显示里面的图片',
+                        style: TextStyle(fontSize: 11.5, color: AppColors.ink3),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _viewChip(
+      StateSetter setSheet, _View v, IconData icon, String label) {
+    final on = _currentView == v;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () {
+          _switchTo(v);
+          setSheet(() {});
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: on ? AppColors.primarySoft : AppColors.bg,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: on ? AppColors.primary : AppColors.line,
+              width: on ? 1.5 : 1,
+            ),
+          ),
+          child: Column(
+            children: [
+              Icon(icon,
+                  size: 20, color: on ? AppColors.primary : AppColors.ink3),
+              const SizedBox(height: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: on ? FontWeight.w600 : FontWeight.w400,
+                  color: on ? AppColors.primary : AppColors.ink2,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   /// 拖动状态：本次拖动是否真的移动过手指。
@@ -1131,13 +1307,18 @@ class _IndexState extends State<Index>
             color: isSelected ? AppColors.primarySoft : Colors.transparent,
             borderRadius: BorderRadius.circular(16),
           ),
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Stack(
                 children: [
-                  GridThumb(key: ValueKey(obj.path), file: obj, size: 58),
+                  GridThumb(
+                    key: ValueKey(obj.path),
+                    file: obj,
+                    size: _thumbSide,
+                    borderRadius: 14,
+                  ),
                   if (selectionMode)
                     Positioned(
                       right: -2,
@@ -1146,7 +1327,7 @@ class _IndexState extends State<Index>
                     ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               Text(
                 obj.name,
                 maxLines: 2,
