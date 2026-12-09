@@ -7,7 +7,9 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/exception/BusinessException.dart';
+import 'package:cloudpavilion/util/AsyncGate.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
+import 'package:cloudpavilion/util/ThumbDiag.dart';
 
 import '../api/FileApi.dart';
 import '../enums/FileType.dart';
@@ -279,13 +281,27 @@ class _UriThumbState extends State<UriThumb> {
   @override
   void initState() {
     super.initState();
+    ThumbDiag.retryEpoch.addListener(_onRetryAll);
     _maybeLoad();
   }
 
   @override
   void dispose() {
+    ThumbDiag.retryEpoch.removeListener(_onRetryAll);
     _retryTimer?.cancel();
     super.dispose();
+  }
+
+  void _onRetryAll() {
+    if (!mounted) return;
+    _autoRetry = 0;
+    _relink = 0;
+    _cache.remove(widget.uri);
+    setState(() {
+      _url = null;
+      _tick++;
+    });
+    _load(force: true);
   }
 
   @override
@@ -335,7 +351,7 @@ class _UriThumbState extends State<UriThumb> {
         // 反而会给服务端堆一串无用请求、拖慢其它图。
         if (e is BusinessException && e.code < 500) return;
         if (attempt == 2 || !mounted || gen != _gen) {
-          if (attempt == 2) _scheduleRetry();
+          if (attempt == 2) _onLoadFailed(e);
           return;
         }
         await Future.delayed(
@@ -357,12 +373,20 @@ class _UriThumbState extends State<UriThumb> {
     return f;
   }
 
-  /// 取直链 / 下载最终失败：过几秒自己再补一次（最多两轮）
+  /// 取直链 / 下载最终失败：登记 + 过几秒自己再补一次（最多两轮）
+  void _onLoadFailed(Object e) {
+    ThumbDiag.fail(widget.uri, ThumbDiag.reasonOf(e));
+    _scheduleRetry();
+  }
+
   void _scheduleRetry() {
     if (_autoRetry >= 2 || !mounted) return;
     _autoRetry++;
+    final wait = _autoRetry == 1
+        ? const Duration(seconds: 5)
+        : const Duration(seconds: 15);
     _retryTimer?.cancel();
-    _retryTimer = Timer(const Duration(seconds: 5), () {
+    _retryTimer = Timer(wait, () {
       if (!mounted) return;
       _cache.remove(widget.uri);
       setState(() {
@@ -405,7 +429,8 @@ class _UriThumbState extends State<UriThumb> {
         placeholder: fallback,
         errorBuilder: (_, __) => fallback,
         onLinkExpired: _onLinkExpired,
-        onError: (_) => _scheduleRetry(),
+        onError: (e) => _onLoadFailed(e),
+        onLoaded: () => ThumbDiag.ok(widget.uri),
         reloadToken: _tick,
       ),
     );
@@ -480,6 +505,9 @@ class CachedImage extends StatefulWidget {
   /// （URL 相同时 didUpdateWidget 默认不会重来，会一直停在失败的占位）。
   final int reloadToken;
 
+  /// 图片真正显示出来时回调（用于清掉「未加载」计数）
+  final VoidCallback? onLoaded;
+
   const CachedImage({
     super.key,
     required this.url,
@@ -492,6 +520,7 @@ class CachedImage extends StatefulWidget {
     this.onLinkExpired,
     this.onError,
     this.reloadToken = 0,
+    this.onLoaded,
   });
 
   @override
@@ -528,6 +557,21 @@ class _CachedImageState extends State<CachedImage> {
     final url = widget.url;
     final key = widget.cacheKey;
     final gen = ++_gen;
+    if (url.isEmpty) {
+      // 只有稳定的缓存 key、还没有直链：先查一次磁盘缓存。
+      // 命中就立刻显示（重进目录时不必排队等直链），未命中则交给上层，
+      // 等直链到手后 didUpdateWidget 会带着 URL 重新走一遍。
+      final hit = key == null ? null : await ImageDiskCache.get('', key: key);
+      if (!mounted || gen != _gen) return;
+      if (hit != null && hit.existsSync()) {
+        setState(() {
+          _file = hit;
+          _error = null;
+        });
+        widget.onLoaded?.call();
+      }
+      return;
+    }
     // 最多 3 次尝试：服务端缩略图是现场转码，偶发 503 / 连接被掐断很常见，
     // 隔一会儿再来基本都能拿到；一次性放弃就会出现「有些图永远不出缩略图」。
     for (var attempt = 0; attempt < 3; attempt++) {
@@ -546,6 +590,7 @@ class _CachedImageState extends State<CachedImage> {
           _file = file;
           _error = null;
         });
+        widget.onLoaded?.call();
         return;
       } catch (e) {
         // 直链失效：重试同一个 URL 没用，清掉缓存并请上层换直链
@@ -647,17 +692,72 @@ class _GridThumbState extends State<GridThumb> {
   /// 重载令牌：让 CachedImage 在 URL 未变时也重新下载
   int _tick = 0;
 
+  /// 缩略图接口彻底拿不到时的兜底：直接下原图，交给 cacheWidth 降采样显示。
+  /// 服务端缩略图转码挂了也能有图（只在图片、体积不大、且次数有限时启用）。
+  String? _fallbackUrl;
+  bool _triedFallback = false;
+  static int _fallbackCount = 0;
+
+  /// 兜底取原图直链也要限流：一屏同时兜底会把服务端再打一遍
+  static final AsyncGate _fallbackGate =
+      AsyncGate(2, minInterval: const Duration(milliseconds: 200));
+
   @override
   void initState() {
     super.initState();
+    ThumbDiag.retryEpoch.addListener(_onRetryAll);
     _maybeLoad();
   }
 
   @override
   void dispose() {
+    ThumbDiag.retryEpoch.removeListener(_onRetryAll);
     _retryTimer?.cancel();
     super.dispose();
   }
+
+  /// 页面上的「重试」按钮：清空直链缓存，整张图从零来一遍
+  void _onRetryAll() {
+    if (!mounted) return;
+    _autoRetry = 0;
+    _relink = 0;
+    _triedFallback = false;
+    _cache.remove(widget.file.path);
+    setState(() {
+      _url = null;
+      _fallbackUrl = null;
+      _tick++;
+    });
+    _load(force: true);
+  }
+
+  /// 纯文本类不值得取缩略图。
+  ///
+  /// 服务端现在把 txt/md 从 LibreOffice 链路里摘掉了（它们本来也没有「封面」
+  /// 可渲染），但接口仍会被调用一次：一次失败 + 一个并发名额 + 一段排队时间。
+  /// 图书记录那种目录动辄几百个 txt，这些请求会把真正有图的文件挤到队尾，
+  /// 表现就是「进目录半天不出图，过一会儿才一张张冒出来」。
+  static const Set<String> _textExts = {
+    'txt', 'md', 'log', 'nfo', 'csv', 'json', 'xml', 'html', 'htm',
+    'js', 'ts', 'css', 'srt', 'ass', 'ini', 'yml', 'yaml', 'conf',
+  };
+
+  /// 该文件是否可以出缩略图（图片 / 视频 / 音频 / 可渲染的文档）
+  static bool _canThumb(FileItemModel f) {
+    final name = f.name;
+    if (FileType.isImage(f.type, name) ||
+        FileType.isVideo(f.type, name) ||
+        FileType.isAudio(f.type, name)) {
+      return true;
+    }
+    if (!FileType.isDoc(f.type, name)) return false;
+    final dot = name.lastIndexOf('.');
+    if (dot < 0) return false;
+    return !_textExts.contains(name.substring(dot + 1).toLowerCase());
+  }
+
+  /// 本文件是否需要缩略图（false 时直接画类型图标，连磁盘都不查）
+  bool _wants = false;
 
   @override
   void didUpdateWidget(covariant GridThumb oldWidget) {
@@ -665,18 +765,17 @@ class _GridThumbState extends State<GridThumb> {
     // 列表滚动复用 State 时，换文件则重新加载，避免残留上一个文件的图片
     if (oldWidget.file.path != widget.file.path) {
       _relink = 0;
+      _autoRetry = 0;
+      _triedFallback = false;
+      _url = null;
+      _fallbackUrl = null;
       _maybeLoad();
     }
   }
 
   void _maybeLoad() {
-    // 图片 / 视频 / 音频 / 文档（封面缩略图）均尝试加载缩略图
-    if (FileType.isImage(widget.file.type, widget.file.name) ||
-        FileType.isVideo(widget.file.type, widget.file.name) ||
-        FileType.isAudio(widget.file.type, widget.file.name) ||
-        FileType.isDoc(widget.file.type, widget.file.name)) {
-      _load();
-    }
+    _wants = _canThumb(widget.file);
+    if (_wants) _load();
   }
 
   Future<void> _load({bool force = false}) async {
@@ -701,7 +800,7 @@ class _GridThumbState extends State<GridThumb> {
         // 反而会给服务端堆一串无用请求、拖慢其它图。
         if (e is BusinessException && e.code < 500) return;
         if (attempt == 2 || !mounted || gen != _gen) {
-          if (attempt == 2) _scheduleRetry();
+          if (attempt == 2) _onLoadFailed(e);
           return;
         }
         await Future.delayed(
@@ -744,9 +843,14 @@ class _GridThumbState extends State<GridThumb> {
   void _scheduleRetry() {
     if (_autoRetry >= 2 || !mounted) return;
     _autoRetry++;
+    final wait = _autoRetry == 1
+        ? const Duration(seconds: 5)
+        : const Duration(seconds: 15);
     _retryTimer?.cancel();
-    _retryTimer = Timer(const Duration(seconds: 5), () {
+    _retryTimer = Timer(wait, () {
       if (!mounted) return;
+      // 已经用原图兜底显示出来了，就别再拿缩略图把它换掉
+      if (_fallbackUrl != null) return;
       _cache.remove(widget.file.path);
       setState(() {
         _url = null;
@@ -754,6 +858,31 @@ class _GridThumbState extends State<GridThumb> {
       });
       _load(force: true);
     });
+  }
+
+  /// 缩略图彻底失败：登记给页面提示条，并尝试用原图兜底
+  void _onLoadFailed(Object e) {
+    ThumbDiag.fail(widget.file.path, ThumbDiag.reasonOf(e));
+    _scheduleRetry();
+    _tryFallback();
+  }
+
+  /// 兜底：直接下原图，按显示尺寸降采样，保证「至少能看到图」。
+  /// 只对图片、且体积 ≤5MB 生效；一个会话最多兜底 20 张，避免跑掉大量流量。
+  Future<void> _tryFallback() async {
+    if (_triedFallback || !mounted) return;
+    _triedFallback = true;
+    final f = widget.file;
+    if (!FileType.isImage(f.type, f.name)) return;
+    if (f.size > 5 * 1024 * 1024) return;
+    if (_fallbackCount >= 20) return;
+    _fallbackCount++;
+    try {
+      final url =
+          await _fallbackGate.run(() => FileApi.getDownloadUrl(f.path, download: false));
+      if (!mounted || url.isEmpty || _url != null) return;
+      setState(() => _fallbackUrl = url);
+    } catch (_) {}
   }
 
   @override
@@ -764,19 +893,39 @@ class _GridThumbState extends State<GridThumb> {
         size: widget.size,
         borderRadius: widget.borderRadius);
     final url = _url;
-    if (url == null || url.isEmpty) return fallback;
+    final full = (url == null || url.isEmpty) ? _fallbackUrl : null;
+    final shown = (url != null && url.isNotEmpty) ? url : (full ?? '');
+    // 直链还没到手，但磁盘缓存里可能已经有这张缩略图（key 只跟 URI 有关）：
+    // 让 CachedImage 先用空 URL 查一次盘，命中就立刻显示，
+    // 重进目录 / 下拉刷新时不必等直链排到队。
+    final diskOnly = shown.isEmpty && _wants;
+    if (shown.isEmpty && !diskOnly) return fallback;
+    final isFullFallback = full != null;
     return ClipRRect(
       borderRadius: BorderRadius.circular(widget.borderRadius),
       child: CachedImage(
-        url: url,
-        cacheKey: 'thumb:${widget.file.path}',
+        url: shown,
+        // 原图兜底用另一个 key，避免和小尺寸缩略图互相污染
+        cacheKey: isFullFallback
+            ? 'thumbfull:${widget.file.path}'
+            : 'thumb:${widget.file.path}',
         width: widget.size,
         height: widget.size,
         fit: BoxFit.cover,
         placeholder: fallback,
         errorBuilder: (_, __) => fallback,
-        onLinkExpired: _onLinkExpired,
-        onError: (_) => _scheduleRetry(),
+        onLinkExpired: isFullFallback ? null : _onLinkExpired,
+        onError: (e) {
+          if (isFullFallback) {
+            // 连原图都下不动：只登记，不再反复换直链
+            ThumbDiag.fail(widget.file.path, ThumbDiag.reasonOf(e));
+            return;
+          }
+          ThumbDiag.fail(widget.file.path, ThumbDiag.reasonOf(e));
+          _scheduleRetry();
+          _tryFallback();
+        },
+        onLoaded: () => ThumbDiag.ok(widget.file.path),
         reloadToken: _tick,
       ),
     );
@@ -1983,5 +2132,98 @@ class _FileDetailSheetState extends State<_FileDetailSheet> {
     String two(int v) => v.toString().padLeft(2, '0');
     return '${l.year}-${two(l.month)}-${two(l.day)} '
         '${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
+  }
+}
+
+/// 「N 张缩略图未加载 · 重试」提示条。
+///
+/// 缩略图是服务端现场转码，忙起来会 503 / 超时；失败如果只是静默变成图标，
+/// 用户只会觉得「这 App 又卡住了」。这里把失败数量摆出来，点开能看到原因分布，
+/// 一键重新排队加载。
+class ThumbRetryPill extends StatelessWidget {
+  const ThumbRetryPill({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: ThumbDiag.pending,
+      builder: (context, n, _) {
+        if (n <= 0) return const SizedBox.shrink();
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(999),
+            onTap: () => _showDetail(context),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.surface,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: AppColors.line),
+                boxShadow: const [
+                  BoxShadow(
+                    color: AppColors.shadow,
+                    blurRadius: 16,
+                    offset: Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.image_not_supported_outlined,
+                      size: 15, color: AppColors.ink3),
+                  const SizedBox(width: 6),
+                  Text('$n 张缩略图未加载 · 点此重试',
+                      style: TextStyle(fontSize: 12, color: AppColors.ink2)),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showDetail(BuildContext context) {
+    final items = ThumbDiag.summary.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('缩略图加载失败'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('共 ${ThumbDiag.pending.value} 张没显示出来：'),
+            const SizedBox(height: 8),
+            ...items.map((e) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text('· ${e.key}：${e.value} 张'),
+                )),
+            const SizedBox(height: 10),
+            Text(
+              '多半是服务端生成缩略图来不及（503）或网络超时。'
+              '点「全部重试」会重新排队加载，已加载成功的不会重复下载。',
+              style: TextStyle(fontSize: 12, color: AppColors.ink3),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(c).pop(),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(c).pop();
+              ThumbDiag.retryAll();
+            },
+            child: const Text('全部重试'),
+          ),
+        ],
+      ),
+    );
   }
 }

@@ -40,7 +40,7 @@ class ImageDiskCache {
   /// 单张图片的整体下载上限（建连 + 首字节 + 读完）；超时即中止连接
   static const Duration _connectTimeout = Duration(seconds: 12);
   static const Duration _responseTimeout = Duration(seconds: 15);
-  static const Duration _bodyTimeout = Duration(seconds: 30);
+  static const Duration _bodyTimeout = Duration(seconds: 20);
 
   static Directory? _dir;
   static final Map<String, Future<File>> _inflight = {};
@@ -59,11 +59,15 @@ class ImageDiskCache {
   static HttpClient get _http => _client ??= HttpClient()
     ..connectionTimeout = _connectTimeout
     ..idleTimeout = const Duration(seconds: 45)
-    ..maxConnectionsPerHost = 8
+    ..maxConnectionsPerHost = 16
     ..autoUncompress = true;
 
-  /// 同时下载的图片数：太多会互相抢带宽、也会把服务端打爆
-  static final AsyncGate _gate = AsyncGate(5);
+  /// 同时下载的图片数。
+  ///
+  /// 原来是 4 并发 + 70ms 匀速放行，服务端缩略图还会偶发 503；现在服务端已经
+  /// 扩容修好（4 worker / 2GB / 去限流），瓶颈已经不在服务端，而在客户端的
+  /// 排队节奏上。放宽到 10 并发、去掉间隔，接近浏览器对同一域名的并发水平。
+  static final AsyncGate _gate = AsyncGate(10);
 
   static Future<Directory> dir() async {
     final cached = _dir;

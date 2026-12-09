@@ -304,14 +304,30 @@ class FileApi {
     invalidateListCache();
   }
 
-  /// 缩略图接口是「一张图一次请求」，一屏几十张如果全放出去，服务端要同时
-  /// 现场转码几十张图，排不过来就返回 503（网页端缩略图大面积空白的成因），
-  /// 客户端也会互相抢带宽。这里限并发 6，总耗时反而更短。
-  static final AsyncGate _thumbGate = AsyncGate(6);
+  /// 缩略图直链接口的并发上限。
+  ///
+  /// 之前这里是 4 并发 + 110ms 匀速放行（≈9 个/秒）。那套参数是服务端
+  /// 还在「768MB 内存 + 15 个 worker + txt 交给 LibreOffice」时定的：
+  /// 服务端确实会被打爆，限流是为了不 503。服务端修好之后（4 个 worker、
+  /// 无 nginx 限流、txt 不再走 LibreOffice），这个节奏就成了唯一的瓶颈：
+  /// 一屏 40 张图，光「取直链」就是 40 × 110ms ≈ 4.4 秒，用户看到的就是
+  /// 缩略图一张一张往外蹦、而且后面几张总也不出来。
+  ///
+  /// 现在与网页端对齐：同时放 10 个，不做匀速间隔。直链接口本身很轻
+  /// （命中缓存时 20ms 级），真正的重活在后面拉图那一步。
+  static final AsyncGate _thumbGate = AsyncGate(10);
 
   /// 缩略图接口自身的超时：服务端现场转码偶发卡住，默认 60 秒会把闸门名额
   /// 占死一分钟，后面的图全部排队失败。这里收紧到 15 秒，卡住就放弃重试。
   static const Duration _thumbTimeout = Duration(seconds: 15);
+
+  /// 缩略图直链的复用期。
+  ///
+  /// 直链带 1 小时签名，但**没必要按 1 小时丢弃**：过期后服务端会返回 403，
+  /// 客户端收到 403 会立刻换新直链（见 CachedImage.onLinkExpired）。
+  /// 把复用期拉长，等于每个文件一辈子只请求一次缩略图接口，
+  /// 大幅减少「进目录时几十个请求一起打服务端」的压力。
+  static const Duration _thumbUrlKeep = Duration(days: 30);
 
   /// 获取图片缩略图 URL
   /// 自动处理混淆 URL 解码与相对路径补全；非图片或失败时返回 null。
@@ -342,18 +358,10 @@ class FileApi {
       url = '$base$url';
     }
 
-    // 与下载直链同机制：有效期取接口 expires，缺省按 1 小时，预留安全余量
-    DateTime? expires;
-    final rawExpires = data['expires'];
-    if (rawExpires is String && rawExpires.isNotEmpty) {
-      expires = DateTime.tryParse(rawExpires);
-    }
-    final now = DateTime.now();
-    final ttlMs = expires == null
-        ? const Duration(hours: 1).inMilliseconds
-        : expires.difference(now).inMilliseconds;
-    final marginMs = (ttlMs * 0.1).clamp(10000, 60000).toInt();
-    _saveUrlCache(key, url, now.millisecondsSinceEpoch + ttlMs - marginMs);
+    // 不按接口给的 expires 丢弃：过期后下载会 403，届时自动换新直链。
+    // 这样每个文件一辈子只需要请求一次缩略图接口（详见 _thumbUrlKeep）。
+    _saveUrlCache(key, url,
+        DateTime.now().add(_thumbUrlKeep).millisecondsSinceEpoch);
     return url;
   }
 

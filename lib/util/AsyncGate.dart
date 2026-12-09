@@ -18,6 +18,7 @@ class AsyncGate {
   AsyncGate(
     this.maxConcurrent, {
     this.queueTimeout = const Duration(seconds: 25),
+    this.minInterval = Duration.zero,
   }) : assert(maxConcurrent > 0);
 
   /// 允许同时进行的任务数
@@ -26,8 +27,18 @@ class AsyncGate {
   /// 排队等待名额的上限，超时即放弃（不进入任务）
   final Duration queueTimeout;
 
+  /// 两次「开始」之间的最小间隔（匀速放行）。
+  ///
+  /// 只限并发是不够的：一屏 30 张图会在同一瞬间把 30 个请求排好队，
+  /// 名额一空就立刻补位，服务端看到的仍是一串密不透风的请求，缩略图现场
+  /// 转码扛不住就 503。加上间隔后请求变成匀速的，成功率明显更高。
+  final Duration minInterval;
+
   int _running = 0;
   final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+
+  /// 下一次允许开始的时间（毫秒时间戳）
+  int _nextStartAt = 0;
 
   /// 当前排队中的任务数（调试用）
   int get waiting => _waiters.length;
@@ -67,9 +78,21 @@ class AsyncGate {
   Future<T> run<T>(Future<T> Function() task) async {
     await _acquire();
     try {
+      await _pace();
       return await task();
     } finally {
       _release();
     }
+  }
+
+  /// 匀速放行：距上一次「开始」不足 [minInterval] 就等一下
+  Future<void> _pace() async {
+    if (minInterval <= Duration.zero) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now < _nextStartAt) {
+      await Future.delayed(Duration(milliseconds: _nextStartAt - now));
+    }
+    _nextStartAt = DateTime.now().millisecondsSinceEpoch +
+        minInterval.inMilliseconds;
   }
 }
