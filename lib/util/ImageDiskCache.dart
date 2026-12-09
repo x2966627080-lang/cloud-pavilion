@@ -281,9 +281,17 @@ class ImageDiskCache {
       final d = await dir();
       final entries = <({File file, int size, DateTime time})>[];
       var total = 0;
+      final staleBefore = DateTime.now().subtract(const Duration(minutes: 10));
       await for (final e in d.list()) {
         if (e is! File) continue;
-        if (e.path.endsWith(_partSuffix)) continue; // 正在写的分片不动
+        if (e.path.endsWith(_partSuffix)) {
+          // 下载失败留下的分片：超过 10 分钟的直接清掉，避免越积越多
+          try {
+            final st = await e.stat();
+            if (st.modified.isBefore(staleBefore)) await e.delete();
+          } catch (_) {}
+          continue; // 正在写的分片不动
+        }
         try {
           final st = await e.stat();
           total += st.size;
