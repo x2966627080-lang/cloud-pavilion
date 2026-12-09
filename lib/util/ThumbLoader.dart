@@ -29,8 +29,9 @@ class ThumbLoader {
   /// 新目录的图基本能立刻拿到名额。
   ///
   /// 排队上限也收紧到 8 秒：等太久不如早点失败、交给下一轮重试。
-  static final AsyncGate _gate =
-      AsyncGate(10, queueTimeout: const Duration(seconds: 30));
+  /// 同时在飞的任务数。服务端弱（自建 / 机械硬盘）就别一次压十个，
+  /// 6 个让它一张张来；排队**不设上限**，等多久都行。
+  static final AsyncGate _gate = AsyncGate(6, queueTimeout: null);
 
   /// 内存缓存（插入序 = LRU 近似），按总字节数封顶
   static final Map<String, Uint8List> _mem = {};
@@ -89,12 +90,10 @@ class ThumbLoader {
     // 兜底超时：闸门排队 + 下载最长给 25 秒。超时这条在途记录必须清掉，
     // 否则后面每一次请求都会拿到这个已经死掉的 Future，这个 URI 就永久卡住
     // （「退出重进也不行」的那种）。
+    // 这里**不加总时长超时**：慢是允许的，只有「连接真的不动了」才失败，
+    // 那个判断在下载层（卡死看门狗）和接口层（Dio 超时）各自负责。
     f = _gate
         .run(() => _fetch(uri, onProgress, onFail))
-        .timeout(const Duration(seconds: 80), onTimeout: () {
-      onFail?.call('超时');
-      return null;
-    })
         .catchError((Object _) => null)
         .whenComplete(() => _inflight.remove(uri));
     _inflight[uri] = f;

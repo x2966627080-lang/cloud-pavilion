@@ -37,10 +37,16 @@ class ImageDiskCache {
   static const String _dirName = 'cpimg';
   static const String _partSuffix = '.part';
 
-  /// 单张图片的整体下载上限（建连 + 首字节 + 读完）；超时即中止连接
-  static const Duration _connectTimeout = Duration(seconds: 12);
-  static const Duration _responseTimeout = Duration(seconds: 45);
-  static const Duration _bodyTimeout = Duration(seconds: 45);
+  /// 建连上限。家用带宽 + 弱服务端，握手慢一点是常态，给 20 秒。
+  static const Duration _connectTimeout = Duration(seconds: 20);
+
+  /// 等首个响应字节的上限。服务端可能正在现场生成缩略图（尤其机械硬盘），
+  /// 这里必须给得足够宽 —— 提前放弃只会把「马上就好的请求」变成失败重来。
+  static const Duration _responseTimeout = Duration(seconds: 180);
+
+  /// **卡死判定**（不是总时长）：连续这么久没收到任何字节才认为连接死了。
+  /// 只要数据还在慢慢流，就永远不掐断 —— 慢是正常的，不动才是故障。
+  static const Duration _stallTimeout = Duration(seconds: 60);
 
   /// 缓存目录：**缓存的是 Future 而不是结果**。
   ///
@@ -72,7 +78,9 @@ class ImageDiskCache {
   /// 原来是 4 并发 + 70ms 匀速放行，服务端缩略图还会偶发 503；现在服务端已经
   /// 扩容修好（4 worker / 2GB / 去限流），瓶颈已经不在服务端，而在客户端的
   /// 排队节奏上。放宽到 10 并发、去掉间隔，接近浏览器对同一域名的并发水平。
-  static final AsyncGate _gate = AsyncGate(10);
+  /// 同时下载数。服务端（自建、可能跑在机械硬盘上）更怕并发压满，
+  /// 6 个足够让首屏一张张出图；排队不设上限，等多久都行。
+  static final AsyncGate _gate = AsyncGate(6, queueTimeout: null);
 
   static Future<Directory> dir() {
     return _dirFuture ??= () async {
@@ -148,20 +156,35 @@ class ImageDiskCache {
           final sink = part.openWrite();
           final total = resp.contentLength > 0 ? resp.contentLength : null;
           var received = 0;
+          // 卡死看门狗：每收到一块就重置。只有「一段时间一个字节都没有」
+          // 才掐断；慢慢下多久都行（机械硬盘/家宽就是这样）。
+          var stalled = false;
+          Timer? stall;
+          void bumpStall() {
+            stall?.cancel();
+            stall = Timer(_stallTimeout, () {
+              stalled = true;
+              req.abort();
+            });
+          }
+
+          bumpStall();
           try {
-            // 硬超时：body 卡住时直接掐断连接，否则名额会被永久占住
-            final body = resp.forEach((chunk) {
+            await resp.forEach((chunk) {
               sink.add(chunk);
               received += chunk.length;
+              bumpStall();
               try {
                 _progress[cacheKey]?.call(received, total);
               } catch (_) {}
-            }).catchError((Object _) {});
-            await body.timeout(_bodyTimeout, onTimeout: () {
-              req.abort();
-              throw TimeoutException('图片下载超时', _bodyTimeout);
             });
+          } catch (e) {
+            if (stalled) {
+              throw TimeoutException('连接长时间没有数据', _stallTimeout);
+            }
+            rethrow;
           } finally {
+            stall?.cancel();
             try {
               await sink.flush();
             } catch (_) {}

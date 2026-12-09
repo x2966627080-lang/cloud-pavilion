@@ -24,8 +24,11 @@ class AsyncGate {
   /// 允许同时进行的任务数
   final int maxConcurrent;
 
-  /// 排队等待名额的上限，超时即放弃（不进入任务）
-  final Duration queueTimeout;
+  /// 排队等待名额的上限；**null 表示一直等**。
+  ///
+  /// 家用服务器 + 机械硬盘的场景下，请求慢是常态而不是故障：
+  /// 排队被掐断只会让「本来再过两秒就能拿到」的图片变成失败重来。
+  final Duration? queueTimeout;
 
   /// 两次「开始」之间的最小间隔（匀速放行）。
   ///
@@ -54,8 +57,13 @@ class AsyncGate {
     }
     final waiter = Completer<void>();
     _waiters.add(waiter);
+    final cap = queueTimeout;
+    if (cap == null) {
+      await waiter.future;
+      return;
+    }
     try {
-      await waiter.future.timeout(queueTimeout);
+      await waiter.future.timeout(cap);
     } on TimeoutException {
       // 超时与「刚好被放行」可能撞在同一拍：名额已经交到手上就不能丢，
       // 否则这个名额会永久泄漏（队列里没人再持有它）。

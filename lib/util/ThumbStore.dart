@@ -88,7 +88,7 @@ class _ThumbEntry {
   /// 超过这个时间还没结果，才认定这次请求真的卡死了、重开一条。
   /// 必须明显大于链路自身的超时（直链接口最长 60 秒），否则扫描会误判
   /// 「正在跑」为「卡住了」，白开一条并行链。
-  static const Duration _stale = Duration(seconds: 95);
+  static const Duration _stale = Duration(minutes: 6);
 
   bool get _running => _startedAt != null;
 
@@ -130,10 +130,9 @@ class _ThumbEntry {
           if (p >= 0 && (p - cur.progress).abs() < 0.02) return;
           state.value = cur.copyWith(progress: p, loading: true);
         },
-      ).timeout(const Duration(seconds: 75), onTimeout: () {
-        reason = '超时';
-        return null;
-      });
+      );
+      // 故意不加总时长超时：服务端慢（自建 / 机械硬盘）不是错误，
+      // 等到它转完为止。真正卡死的连接由下载层的卡死看门狗兜底。
 
       if (b != null && b.isNotEmpty) {
         _tries = 0;
@@ -157,12 +156,13 @@ class _ThumbEntry {
   /// 重试几乎必然成功（服务端刚转好、直链刚刷新、网络刚恢复）。所以：
   /// - 还能重试时，进度线**继续走**（不让格子看起来像死了），悄悄重排；
   /// - 只有确定性的失败（服务端明确说没有缩略图 / 4xx）才立刻定格成图标；
-  /// - 重试用尽才登记到「N 张缩略图未加载」。
+  /// - 其余情况**无限重试**（退避到 60 秒一次），只要图还在屏幕上就一直试；
+  /// - 只有确定性失败才登记到「N 张缩略图未加载」。
   void _fail(String reason) {
     final cur = state.value;
     if (cur.done) return;
     final terminal = _isTerminal(reason);
-    if (!terminal && _tries < _retryDelays.length) {
+    if (!terminal && state.hasSubs) {
       // 保持 loading、进度回到不确定态：用户看到的是「还在转」而不是「没了」
       state.value = cur.copyWith(loading: true, progress: -1);
       _scheduleRetry();
@@ -173,12 +173,15 @@ class _ThumbEntry {
   }
 
   /// 重试间隔：第一次很快（0.6 秒）—— 服务端往往刚好在这一刻转完，
-  /// 这也是「手动重进就秒开」的自动化版本。
+  /// 这也是「手动重进就秒开」的自动化版本；之后逐步退避到 60 秒一次，
+  /// **只要这张图还在屏幕上就一直重试**，不设次数上限。
   static const List<Duration> _retryDelays = [
     Duration(milliseconds: 600),
     Duration(seconds: 2),
     Duration(seconds: 6),
     Duration(seconds: 15),
+    Duration(seconds: 30),
+    Duration(seconds: 60),
   ];
 
   /// 确定性失败：重试也不会变好，别把请求当饭吃
@@ -194,12 +197,15 @@ class _ThumbEntry {
   }
 
   void _scheduleRetry() {
-    if (_tries >= _retryDelays.length) return;
-    final delay = _retryDelays[_tries];
+    final delay = _retryDelays[
+        _tries < _retryDelays.length ? _tries : _retryDelays.length - 1];
     _tries++;
     _retryTimer?.cancel();
     _retryTimer = Timer(delay, () {
       if (state.value.done) return;
+      // 已经滚出屏幕（没人订阅）就不再耗流量和电；滚回来时格子会重建、
+      // 重新 ensure 一次，自然接上。
+      if (!state.hasSubs) return;
       _run(force: true);
     });
   }
