@@ -43,6 +43,7 @@ class FileApi {
     // 直链 URL 缓存随账号一并清空，防止跨账号复用
     _urlCache.clear();
     _urlCacheExpiryAt.clear();
+    _thumbInflight.clear();
     _urlCacheLoaded = false;
     // 重置落盘链，避免 pending 写把旧账号直链缓存写回
     _urlCacheSaveTimer?.cancel();
@@ -329,11 +330,26 @@ class FileApi {
   /// 大幅减少「进目录时几十个请求一起打服务端」的压力。
   static const Duration _thumbUrlKeep = Duration(days: 30);
 
+  /// 取直链请求的在途去重表。
+  ///
+  /// 同一个文件可能同时被「页面预热」和「格子自己加载」请求到（还有列表和
+  /// 网格切换时的重复构建），没有这张表就会把同一张图请求两三次：既慢，
+  /// 又会让服务端多做一遍无谓的转码。
+  static final Map<String, Future<String?>> _thumbInflight = {};
+
   /// 获取图片缩略图 URL
   /// 自动处理混淆 URL 解码与相对路径补全；非图片或失败时返回 null。
   /// 缩略图直链带有效期（默认 1 小时）：持久化复用同一 URL，
   /// 保证 CachedImage 缓存 key（url）稳定，避免每次浏览列表重复下载缩略图。
-  static Future<String?> getThumbnailUrl(String uri) async {
+  static Future<String?> getThumbnailUrl(String uri) {
+    final running = _thumbInflight[uri];
+    if (running != null) return running;
+    final f = _getThumbnailUrl(uri);
+    _thumbInflight[uri] = f;
+    return f.whenComplete(() => _thumbInflight.remove(uri));
+  }
+
+  static Future<String?> _getThumbnailUrl(String uri) async {
     await _loadUrlCache();
     final key = '${await _sitePrefix()}|thumb|$uri';
     final cached = _readUrlCache(key);

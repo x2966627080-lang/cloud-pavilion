@@ -42,7 +42,12 @@ class ImageDiskCache {
   static const Duration _responseTimeout = Duration(seconds: 15);
   static const Duration _bodyTimeout = Duration(seconds: 20);
 
-  static Directory? _dir;
+  /// 缓存目录：**缓存的是 Future 而不是结果**。
+  ///
+  /// 首次进目录时一屏几十个缩略图会同时走到这里，若只缓存结果，第一个请求
+  /// 还没返回时其余几十个都会各自再 `getTemporaryDirectory()` 一次——几十次
+  /// 平台通道往返，主线程被拖住，缩略图就"要等一会儿才出"。
+  static Future<Directory>? _dirFuture;
   static final Map<String, Future<File>> _inflight = {};
   static bool _trimming = false;
   static int _lastTrimAt = 0;
@@ -69,16 +74,15 @@ class ImageDiskCache {
   /// 排队节奏上。放宽到 10 并发、去掉间隔，接近浏览器对同一域名的并发水平。
   static final AsyncGate _gate = AsyncGate(10);
 
-  static Future<Directory> dir() async {
-    final cached = _dir;
-    if (cached != null) return cached;
-    final tmp = await getTemporaryDirectory();
-    final d = Directory('${tmp.path}${Platform.pathSeparator}$_dirName');
-    if (!await d.exists()) {
-      await d.create(recursive: true);
-    }
-    _dir = d;
-    return d;
+  static Future<Directory> dir() {
+    return _dirFuture ??= () async {
+      final tmp = await getTemporaryDirectory();
+      final d = Directory('${tmp.path}${Platform.pathSeparator}$_dirName');
+      if (!await d.exists()) {
+        await d.create(recursive: true);
+      }
+      return d;
+    }();
   }
 
   /// 稳定哈希：同一 key 跨进程 / 跨重启都映射到同一个文件名

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart' hide FileType;
@@ -638,6 +639,22 @@ class _IndexState extends State<Index>
     _changeDir(obj.path, dir: 1, apply: () => _folderStack.add(obj));
   }
 
+  /// 预热首屏的缩略图直链。
+  ///
+  /// 不给格子「各自去排队」：列表数据刚到手就把前两屏的直链请求压进队列，
+  /// 等格子建出来时多半已是内存命中，直接开下图片。并发由 FileApi 的闸门
+  /// 控制，同一 URI 在途只发一次，不会重复打服务端。
+  void _warmThumbs() {
+    var n = 0;
+    for (final f in currentList) {
+      if (n >= 60) break;
+      if (!fileHasThumb(f)) continue;
+      n++;
+      unawaited(
+          FileApi.getThumbnailUrl(f.path).catchError((Object _) => null));
+    }
+  }
+
   /// 切换目录的统一入口：先给「正在加载」的反馈，拿到数据后再播横向翻页动画。
   ///
   /// [dir] 为 +1 表示进入更深一层（新页从右侧推入、当前页向左退出，观感就是
@@ -669,6 +686,7 @@ class _IndexState extends State<Index>
         _navDir = dir;
         _navSerial++;
       });
+      _warmThumbs();
       _saveFolderStack();
     } catch (e) {
       if (mounted) setState(() => _dirLoading = false);
@@ -772,6 +790,7 @@ class _IndexState extends State<Index>
         _totalItems = page.totalItems;
         _loadMoreFailed = false;
       });
+      _warmThumbs();
     } catch (e) {
       _showLoadError(e);
     }
@@ -801,6 +820,7 @@ class _IndexState extends State<Index>
         _totalItems = page.totalItems;
         _loadMoreFailed = false;
       });
+      _warmThumbs();
       // 服务端返回空页但仍有 token：防止无限续拉，视为末页
       if (page.items.isEmpty) {
         setState(() => _nextToken = '');

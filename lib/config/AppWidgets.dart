@@ -344,7 +344,12 @@ class _UriThumbState extends State<UriThumb> {
       try {
         final url = await _fetchThumbUrl(uri);
         if (!mounted || gen != _gen) return;
-        if (url != null && url.isNotEmpty) setState(() => _url = url);
+        if (url == null || url.isEmpty) {
+          // 接口通了却没给直链（多半是这个文件真没有缩略图）：
+          // 不排队重试，交给看门狗在 1.5 秒后补一次，再没有就认了
+          return;
+        }
+        setState(() => _url = url);
         return;
       } catch (e) {
         // 业务码失败（该文件本来就没有缩略图）属于确定性失败，重试没意义，
@@ -537,10 +542,33 @@ class _CachedImageState extends State<CachedImage> {
   /// 解码失败的图最多剔除重下一次，防止无限循环
   bool _purged = false;
 
+  /// 看门狗：2.5 秒还没有文件也没有报错，就再推一次下载
+  /// （下载在 ImageDiskCache 内部按 key 去重，重推不会产生第二份流量）
+  Timer? _watchdog;
+  int _bark = 0;
+
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _watchdog?.cancel();
+    super.dispose();
+  }
+
+  void _armWatchdog() {
+    _watchdog?.cancel();
+    if (_bark >= 3) return;
+    _watchdog = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted) return;
+      if (_file != null || _error != null) return;
+      _bark++;
+      _load();
+      _armWatchdog();
+    });
   }
 
   @override
@@ -549,6 +577,7 @@ class _CachedImageState extends State<CachedImage> {
     if (oldWidget.url != widget.url ||
         oldWidget.reloadToken != widget.reloadToken) {
       _purged = false;
+      _bark = 0;
       _load();
     }
   }
@@ -557,6 +586,7 @@ class _CachedImageState extends State<CachedImage> {
     final url = widget.url;
     final key = widget.cacheKey;
     final gen = ++_gen;
+    _armWatchdog();
     if (url.isEmpty) {
       // 只有稳定的缓存 key、还没有直链：先查一次磁盘缓存。
       // 命中就立刻显示（重进目录时不必排队等直链），未命中则交给上层，
@@ -656,6 +686,31 @@ class _CachedImageState extends State<CachedImage> {
   }
 }
 
+/// 纯文本类不值得取缩略图。
+///
+/// 服务端现在把 txt/md 从 LibreOffice 链路里摘掉了（它们本来也没有「封面」
+/// 可渲染），但接口仍会被调用一次：一次失败 + 一个并发名额 + 一段排队时间。
+/// 图书记录那种目录动辄几百个 txt，这些请求会把真正有图的文件挤到队尾，
+/// 表现就是「进目录半天不出图，过一会儿才一张张冒出来」。
+const Set<String> _noThumbExts = {
+  'txt', 'md', 'log', 'nfo', 'csv', 'json', 'xml', 'html', 'htm',
+  'js', 'ts', 'css', 'srt', 'ass', 'ini', 'yml', 'yaml', 'conf',
+};
+
+/// 该文件是否可能出缩略图（图片 / 视频 / 音频 / 可渲染的文档）
+bool fileHasThumb(FileItemModel f) {
+  final name = f.name;
+  if (FileType.isImage(f.type, name) ||
+      FileType.isVideo(f.type, name) ||
+      FileType.isAudio(f.type, name)) {
+    return true;
+  }
+  if (!FileType.isDoc(f.type, name)) return false;
+  final dot = name.lastIndexOf('.');
+  if (dot < 0) return false;
+  return !_noThumbExts.contains(name.substring(dot + 1).toLowerCase());
+}
+
 /// 网格缩略图：图片文件加载网络缩略图，其余回退为类型图标
 class GridThumb extends StatefulWidget {
   final FileItemModel file;
@@ -689,6 +744,15 @@ class _GridThumbState extends State<GridThumb> {
   int _autoRetry = 0;
   Timer? _retryTimer;
 
+  /// 看门狗：1.5 秒还没拿到直链就再推一次。
+  ///
+  /// 「第一次进目录不出缩略图、手动切一下视图才出来」就是因为进入目录时的
+  /// 那一轮请求结果没有落到这个 Widget 上（翻页动画期间被重建 / 协程被
+  /// 下一代请求顶掉），而它又没有失败、所以不会触发重试，于是一直挂着。
+  /// 这里不猜是哪一种，统一到点补推：与在途请求合并，不会重复下载。
+  Timer? _watchdog;
+  int _watchdogBark = 0;
+
   /// 重载令牌：让 CachedImage 在 URL 未变时也重新下载
   int _tick = 0;
 
@@ -713,7 +777,23 @@ class _GridThumbState extends State<GridThumb> {
   void dispose() {
     ThumbDiag.retryEpoch.removeListener(_onRetryAll);
     _retryTimer?.cancel();
+    _watchdog?.cancel();
     super.dispose();
+  }
+
+  /// 到点检查：没有直链、也没有明确失败，就再推一次加载
+  void _armWatchdog() {
+    _watchdog?.cancel();
+    if (_watchdogBark >= 2) return;
+    _watchdog = Timer(const Duration(milliseconds: 1500), () {
+      if (!mounted) return;
+      if (_url != null && _url!.isNotEmpty) return;
+      // 已经有正式的重试排着了（5s/15s），不再叠一层，避免请求风暴
+      if (_autoRetry > 0 || _triedFallback) return;
+      _watchdogBark++;
+      _load(force: true);
+      _armWatchdog();
+    });
   }
 
   /// 页面上的「重试」按钮：清空直链缓存，整张图从零来一遍
@@ -722,6 +802,7 @@ class _GridThumbState extends State<GridThumb> {
     _autoRetry = 0;
     _relink = 0;
     _triedFallback = false;
+    _watchdogBark = 0;
     _cache.remove(widget.file.path);
     setState(() {
       _url = null;
@@ -729,31 +810,7 @@ class _GridThumbState extends State<GridThumb> {
       _tick++;
     });
     _load(force: true);
-  }
-
-  /// 纯文本类不值得取缩略图。
-  ///
-  /// 服务端现在把 txt/md 从 LibreOffice 链路里摘掉了（它们本来也没有「封面」
-  /// 可渲染），但接口仍会被调用一次：一次失败 + 一个并发名额 + 一段排队时间。
-  /// 图书记录那种目录动辄几百个 txt，这些请求会把真正有图的文件挤到队尾，
-  /// 表现就是「进目录半天不出图，过一会儿才一张张冒出来」。
-  static const Set<String> _textExts = {
-    'txt', 'md', 'log', 'nfo', 'csv', 'json', 'xml', 'html', 'htm',
-    'js', 'ts', 'css', 'srt', 'ass', 'ini', 'yml', 'yaml', 'conf',
-  };
-
-  /// 该文件是否可以出缩略图（图片 / 视频 / 音频 / 可渲染的文档）
-  static bool _canThumb(FileItemModel f) {
-    final name = f.name;
-    if (FileType.isImage(f.type, name) ||
-        FileType.isVideo(f.type, name) ||
-        FileType.isAudio(f.type, name)) {
-      return true;
-    }
-    if (!FileType.isDoc(f.type, name)) return false;
-    final dot = name.lastIndexOf('.');
-    if (dot < 0) return false;
-    return !_textExts.contains(name.substring(dot + 1).toLowerCase());
+    _armWatchdog();
   }
 
   /// 本文件是否需要缩略图（false 时直接画类型图标，连磁盘都不查）
@@ -767,6 +824,7 @@ class _GridThumbState extends State<GridThumb> {
       _relink = 0;
       _autoRetry = 0;
       _triedFallback = false;
+      _watchdogBark = 0;
       _url = null;
       _fallbackUrl = null;
       _maybeLoad();
@@ -774,8 +832,11 @@ class _GridThumbState extends State<GridThumb> {
   }
 
   void _maybeLoad() {
-    _wants = _canThumb(widget.file);
-    if (_wants) _load();
+    _wants = fileHasThumb(widget.file);
+    if (_wants) {
+      _load();
+      _armWatchdog();
+    }
   }
 
   Future<void> _load({bool force = false}) async {
