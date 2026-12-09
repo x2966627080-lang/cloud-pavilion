@@ -53,8 +53,36 @@ class TokenManager {
     }
   }
 
-  static Future<String?> _read(String key) async {
+  /// 进程内缓存：token 读过一次就记住。
+  ///
+  /// 这一步是「缩略图一张张慢慢出来」的关键优化之一：Dio 拦截器为了加认证头，
+  /// 每个请求都要读两次安全存储（有效期 + token），而安全存储每次都走
+  /// platform channel 做一次 KeyStore 解密。一屏 30 张缩略图 = 30 次缩略图接口
+  /// = 60 次 KeyStore 操作，全部排在同一个 channel 上，光这一项就能吃掉几百毫秒。
+  static final Map<String, String> _memo = {};
+  static Future<void>? _loading;
+
+  static Future<void> _ensureLoaded() => _loading ??= _loadAll();
+
+  static Future<void> _loadAll() async {
     await _migrateOnce();
+    for (final key in const [
+      _accessKey,
+      _refreshKey,
+      _accessExpiresKey,
+      _refreshExpiresKey,
+    ]) {
+      try {
+        final v = await _readRaw(key);
+        if (v != null) _memo[key] = v;
+      } catch (_) {
+        // 单个 key 读失败不影响其它 key，缺的按「未登录」处理
+      }
+    }
+  }
+
+  /// 真正的读取：安全存储优先，失败 / 未迁移时回退旧明文位置
+  static Future<String?> _readRaw(String key) async {
     try {
       final v = await _storage.read(key: key);
       if (v != null) return v;
@@ -65,6 +93,12 @@ class TokenManager {
     // 避免已登录用户在升级后被动登出
     final legacy = await SpUtils.getString(key);
     return legacy.isEmpty ? null : legacy;
+  }
+
+  static Future<String?> _read(String key) async {
+    await _ensureLoaded();
+    final v = _memo[key];
+    return (v == null || v.isEmpty) ? null : v;
   }
 
   /// 保存 token 对（expires 为 ISO8601 字符串）
@@ -81,6 +115,11 @@ class TokenManager {
         key: _accessExpiresKey, value: accessExpires.toIso8601String());
     await _storage.write(
         key: _refreshExpiresKey, value: refreshExpires.toIso8601String());
+    // 同步内存缓存：登录后立刻生效，避免下一次请求还读到旧的空值
+    _memo[_accessKey] = accessToken;
+    _memo[_refreshKey] = refreshToken;
+    _memo[_accessExpiresKey] = accessExpires.toIso8601String();
+    _memo[_refreshExpiresKey] = refreshExpires.toIso8601String();
   }
 
   /// 读取 access token
@@ -134,6 +173,7 @@ class TokenManager {
   /// 清除 token（安全存储与可能残留的旧明文副本一并清理）
   static Future<void> clear() async {
     _migrated = true; // 主动清除时不再触发迁移
+    _memo.clear();
     for (final key in const [
       _accessKey,
       _refreshKey,

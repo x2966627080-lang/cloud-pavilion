@@ -14,7 +14,9 @@ import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/page/preview/PdfDocumentView.dart';
 import 'package:cloudpavilion/page/tools/ShareSheet.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
+import 'package:cloudpavilion/util/ImageDiskCache.dart';
 import 'package:cloudpavilion/util/LocalFileActions.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:cloudpavilion/util/SpUtils.dart';
 import 'package:cloudpavilion/util/unlockDelete.dart';
 import 'package:path_provider/path_provider.dart';
@@ -145,6 +147,63 @@ class _PreviewPageState extends State<PreviewPage> {
   Future<String> _urlOf(String path) =>
       _urls.putIfAbsent(path, () => FileApi.getDownloadUrl(path, download: false));
 
+  // ---------- 相邻图片预取 ----------
+  //
+  // 左右滑动看下一张时，如果每次都从「取直链 → 下载原图」开始，必然卡一下。
+  // 提前把邻居的缩略图垫上（便宜，列表页多半已有），原图只预取下一张
+  // 且限定 WiFi，避免移动网络下偷偷跑掉几 MB。
+
+  /// 预取当前页左右两侧的图片
+  void _prefetchAround(int index) {
+    for (final d in const [-1, 1]) {
+      final i = index + d;
+      if (i < 0 || i >= _items.length) continue;
+      final item = _items[i];
+      final ext = item.name.split('.').last.toLowerCase();
+      if (!_imageExts.contains(ext)) continue;
+      // 缩略图：直接垫上，翻过去立刻有内容
+      final thumbKey = 'thumb:${item.path}';
+      FileApi.getThumbnailUrl(item.path).then((u) async {
+        if (u == null || u.isEmpty) return;
+        if (await ImageDiskCache.get(u, key: thumbKey) != null) return;
+        await ImageDiskCache.fetch(u, key: thumbKey);
+      }).catchError((_) {});
+      // 原图：只预取紧接着的下一张
+      if (d == 1 && item.size <= 20 * 1024 * 1024) _prefetchFull(item);
+    }
+  }
+
+  static bool? _wifiCache;
+  static DateTime _wifiCheckedAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 当前是否 WiFi（60 秒内复用上次结果，避免每翻一页问一次系统）
+  Future<bool> _onWifi() async {
+    final now = DateTime.now();
+    if (_wifiCache != null &&
+        now.difference(_wifiCheckedAt) < const Duration(seconds: 60)) {
+      return _wifiCache!;
+    }
+    try {
+      final r = await Connectivity().checkConnectivity();
+      _wifiCache = r.contains(ConnectivityResult.wifi) ||
+          r.contains(ConnectivityResult.ethernet);
+    } catch (_) {
+      _wifiCache = false;
+    }
+    _wifiCheckedAt = now;
+    return _wifiCache!;
+  }
+
+  Future<void> _prefetchFull(FileItemModel item) async {
+    try {
+      if (!await _onWifi()) return;
+      final url = await _urlOf(item.path);
+      final key = 'preview:${item.path}:${item.size}';
+      if (await ImageDiskCache.get(url, key: key) != null) return;
+      await ImageDiskCache.fetch(url, key: key);
+    } catch (_) {}
+  }
+
   @override
   void initState() {
     super.initState();
@@ -160,6 +219,9 @@ class _PreviewPageState extends State<PreviewPage> {
     }
     _pageController = PageController(initialPage: _index);
     _setupVideo();
+    // 首屏先把邻居的缩略图 / 下一张原图埋上，滑过去就是秒开
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _prefetchAround(_index));
   }
 
   @override
@@ -590,6 +652,7 @@ class _PreviewPageState extends State<PreviewPage> {
                           // 离开的那张复位，避免回来时还是放大状态
                           _resetZoom(prev);
                           _setupVideo();
+                          _prefetchAround(i);
                         },
                         itemCount: _items.length,
                         itemBuilder: (context, i) => _buildPage(_items[i]),
@@ -693,6 +756,7 @@ class _PreviewPageState extends State<PreviewPage> {
               item.path, () => GlobalKey<_ZoomableImageViewState>()),
           url: snapshot.data!,
           path: item.path,
+          cacheKey: 'preview:${item.path}:${item.size}',
           onTap: () => _setImmersive(!_immersive),
           onZoomChanged: _onImageZoomChanged,
           onEdgeSwipe: _pageBySwipe,
@@ -1200,10 +1264,14 @@ class _ZoomableImageView extends StatefulWidget {
   /// 父级是否已经换过直链重试过了（用于区分文案，避免一直显示「正在重试」）
   final bool retriedAlready;
 
+  /// 磁盘缓存的稳定 key：直链带有效期，换一条 URL 不该让缓存落空
+  final String cacheKey;
+
   const _ZoomableImageView({
     super.key,
     required this.url,
     required this.path,
+    required this.cacheKey,
     required this.onTap,
     required this.onZoomChanged,
     required this.onEdgeSwipe,
@@ -1237,6 +1305,64 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
   void initState() {
     super.initState();
     _tc.addListener(_handleTransform);
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ZoomableImageView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 直链失效后父级会换一条新 URL 重试
+    if (oldWidget.url != widget.url) {
+      _loadError = null;
+      _load();
+    }
+  }
+
+  /// 原图文件 / 先垫上的缩略图 / 加载失败
+  File? _fullFile;
+  File? _thumbFile;
+  Object? _loadError;
+
+  /// 先摸缩略图：列表页多半已经下过，磁盘命中就能立刻出图，
+  /// 不用盯着黑屏等几 MB 的原图——「点开图片半天没反应」的观感主要来自这里。
+  Future<void> _loadThumb() async {
+    try {
+      final u = await FileApi.getThumbnailUrl(widget.path);
+      if (u == null || u.isEmpty || !mounted) return;
+      final f = await ImageDiskCache.get(u, key: 'thumb:${widget.path}');
+      if (!mounted || f == null) return;
+      setState(() => _thumbFile = f);
+    } catch (_) {
+      // 缩略图只是垫场，失败无所谓
+    }
+  }
+
+  /// 原图走磁盘缓存：命中直接读文件（重看一张图不再走网络），
+  /// 未命中才下载；下载完成后写入缓存，下次秒开。
+  Future<void> _load() async {
+    _loadThumb();
+    final url = widget.url;
+    try {
+      final cached = await ImageDiskCache.get(url, key: widget.cacheKey);
+      if (!mounted || url != widget.url) return;
+      if (cached != null) {
+        setState(() {
+          _fullFile = cached;
+          _loadError = null;
+        });
+        return;
+      }
+      final file = await ImageDiskCache.fetch(url, key: widget.cacheKey);
+      if (!mounted || url != widget.url) return;
+      setState(() {
+        _fullFile = file;
+        _loadError = null;
+      });
+    } catch (e) {
+      if (!mounted || url != widget.url) return;
+      setState(() => _loadError = e);
+      widget.onLoadFailed?.call();
+    }
   }
 
   @override
@@ -1344,40 +1470,72 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
           maxScale: _maxScale,
           clipBehavior: Clip.hardEdge,
           child: Center(
-            child: Image.network(
-              widget.url,
-              fit: BoxFit.contain,
-              // 解码完成后再淡入，而不是「啪」一下整张出现：
-              // 硬切会让第一帧看着像闪了一下
-              frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-                if (wasSynchronouslyLoaded) return child;
-                return AnimatedOpacity(
-                  opacity: frame == null ? 0 : 1,
-                  duration: const Duration(milliseconds: 180),
-                  curve: Curves.easeOut,
-                  child: child,
-                );
-              },
-              // 直链失效（服务端返回空 body）时 Flutter 会抛 "empty file"，
-              // 这里交给父级换一条新直链重试
-              errorBuilder: (_, __, ___) {
-                widget.onLoadFailed?.call();
-                return Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text(
-                      widget.retriedAlready
-                          ? '这张图在服务器上只有 0 字节，不是显示问题；\n多半是之前空文件上传留下的，重新上传一次即可'
-                          : '图片加载失败，正在重试…',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: AppColors.ink3, fontSize: 13),
-                    ),
-                  ),
-                );
-              },
-            ),
+            child: _buildImageLayer(context),
           ),
         ),
+      ),
+    );
+  }
+
+  /// 图片层：缩略图先顶上，原图到了再淡入替换
+  Widget _buildImageLayer(BuildContext context) {
+    final full = _fullFile;
+    final thumb = _thumbFile;
+    if (full == null && thumb == null) {
+      if (_loadError != null) return _buildLoadError();
+      return SizedBox(
+        width: 26,
+        height: 26,
+        child: CircularProgressIndicator(
+            strokeWidth: 2.2, color: AppColors.ink3),
+      );
+    }
+    // 原图按屏幕像素宽解码：放大前足够清晰，又不会把 4000px 的原图整张解进内存
+    // （4800 万像素的照片按原尺寸解码要吃 190MB 左右）
+    final mq = MediaQuery.of(context);
+    final decodeW =
+        (mq.size.width * mq.devicePixelRatio).round().clamp(640, 2400);
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        if (thumb != null)
+          Image.file(
+            thumb,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.low,
+          ),
+        if (full != null)
+          Image.file(
+            full,
+            fit: BoxFit.contain,
+            cacheWidth: decodeW,
+            gaplessPlayback: true,
+            // 解码完成后再淡入，而不是「啪」一下整张出现
+            frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+              if (wasSynchronouslyLoaded) return child;
+              return AnimatedOpacity(
+                opacity: frame == null ? 0 : 1,
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOut,
+                child: child,
+              );
+            },
+            errorBuilder: (_, __, ___) => _buildLoadError(),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildLoadError() {
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Text(
+        widget.retriedAlready
+            ? '这张图在服务器上只有 0 字节，不是显示问题；\n多半是之前空文件上传留下的，重新上传一次即可'
+            : '图片加载失败，正在重试…',
+        textAlign: TextAlign.center,
+        style: TextStyle(color: AppColors.ink3, fontSize: 13),
       ),
     );
   }

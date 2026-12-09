@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
 
+import 'package:cloudpavilion/util/AsyncGate.dart';
+
 /// 图片（缩略图 / 封面）磁盘缓存：**按字节数**做 LRU，而不是按条数。
 ///
 /// 为什么不直接用 flutter_cache_manager：它只按「对象个数 + 过期天数」淘汰
@@ -28,6 +30,20 @@ class ImageDiskCache {
   static final Map<String, Future<File>> _inflight = {};
   static bool _trimming = false;
 
+  /// 复用一个 HttpClient：每个请求新建 client 会重新做一次 TCP + TLS 握手，
+  /// 一屏缩略图就是几十次握手，在移动网络下非常致命。
+  /// 复用之后连接保持 keep-alive，后续图片直接复用同一条连接。
+  static HttpClient? _client;
+
+  static HttpClient get _http => _client ??= HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..idleTimeout = const Duration(seconds: 45)
+    ..maxConnectionsPerHost = 6
+    ..autoUncompress = true;
+
+  /// 同时下载的图片数：太多会互相抢带宽、也会把服务端打爆
+  static final AsyncGate _gate = AsyncGate(5);
+
   static Future<Directory> dir() async {
     final cached = _dir;
     if (cached != null) return cached;
@@ -51,22 +67,24 @@ class ImageDiskCache {
   }
 
   /// 命中则直接返回本地文件（不校验过期：图片内容由 URI 决定，变了就是新 URL）
-  static Future<File?> get(String url) async {
+  static Future<File?> get(String url, {String? key}) async {
     try {
       final d = await dir();
-      final f = File('${d.path}${Platform.pathSeparator}${keyOf(url)}');
+      final f = File('${d.path}${Platform.pathSeparator}${keyOf(key ?? url)}');
       if (await f.exists() && await f.length() > 0) return f;
     } catch (_) {}
     return null;
   }
 
   /// 未命中则下载并落盘（同一 URL 并发调用只下载一次）
-  static Future<File> fetch(String url, {Map<String, String>? headers}) {
-    return _inflight.putIfAbsent(url, () async {
+  static Future<File> fetch(String url,
+      {Map<String, String>? headers, String? key}) {
+    final cacheKey = key ?? url;
+    return _inflight.putIfAbsent(cacheKey, () async {
       try {
         final d = await dir();
-        final key = keyOf(url);
-        final dest = File('${d.path}${Platform.pathSeparator}$key');
+        final name = keyOf(cacheKey);
+        final dest = File('${d.path}${Platform.pathSeparator}$name');
         final part = File('${dest.path}$_partSuffix');
         if (await part.exists()) {
           try {
@@ -74,13 +92,14 @@ class ImageDiskCache {
           } catch (_) {}
         }
 
-        final client = HttpClient()
-          ..connectionTimeout = const Duration(seconds: 20);
-        try {
+        final client = _http;
+        await _gate.run(() async {
           final req = await client.getUrl(Uri.parse(url));
           headers?.forEach((k, v) => req.headers.set(k, v));
           final resp = await req.close();
           if (resp.statusCode != HttpStatus.ok) {
+            // 把响应体丢掉，避免连接因为没读完而无法复用
+            await resp.drain<void>();
             throw Exception('HTTP ${resp.statusCode}');
           }
           final sink = part.openWrite();
@@ -90,9 +109,7 @@ class ImageDiskCache {
             await sink.flush();
             await sink.close();
           }
-        } finally {
-          client.close(force: true);
-        }
+        });
 
         if (await part.length() == 0) {
           await part.delete();
@@ -106,7 +123,7 @@ class ImageDiskCache {
         unawaited(trim());
         return dest;
       } finally {
-        _inflight.remove(url);
+        _inflight.remove(cacheKey);
       }
     });
   }

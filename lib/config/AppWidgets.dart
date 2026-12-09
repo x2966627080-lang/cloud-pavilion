@@ -339,6 +339,7 @@ class _UriThumbState extends State<UriThumb> {
       borderRadius: BorderRadius.circular(radius),
       child: CachedImage(
         url: url,
+        cacheKey: 'thumb:${widget.uri}',
         width: widget.size,
         height: widget.size,
         fit: BoxFit.cover,
@@ -396,6 +397,13 @@ class CachedImage extends StatefulWidget {
   final Widget placeholder;
   final Widget Function(BuildContext, Object)? errorBuilder;
 
+  /// 磁盘缓存的稳定 key（缺省用 URL）
+  ///
+  /// 缩略图 / 预览直链都带有效期，过期后服务端会签发一条新 URL；
+  /// 若拿 URL 当 key，一小时后再看同一张图就会缓存落空、重新下载。
+  /// 传文件 URI 这类不变的值，缓存就能一直命中。
+  final String? cacheKey;
+
   const CachedImage({
     super.key,
     required this.url,
@@ -404,6 +412,7 @@ class CachedImage extends StatefulWidget {
     this.fit = BoxFit.cover,
     this.placeholder = const SizedBox.shrink(),
     this.errorBuilder,
+    this.cacheKey,
   });
 
   @override
@@ -430,8 +439,8 @@ class _CachedImageState extends State<CachedImage> {
     final url = widget.url;
     try {
       // 自管磁盘缓存：命中直接读文件，未命中才下载（按总字节数 LRU，5GB → 4GB）
-      final file = await ImageDiskCache.get(url) ??
-          await ImageDiskCache.fetch(url);
+      final file = await ImageDiskCache.get(url, key: widget.cacheKey) ??
+          await _fetchWithRetry(url);
       if (!mounted || url != widget.url) return;
       setState(() {
         _file = file;
@@ -441,6 +450,16 @@ class _CachedImageState extends State<CachedImage> {
       if (!mounted || url != widget.url) return;
       // 失败时保留旧图（若有），否则显示占位
       setState(() => _error = e);
+    }
+  }
+
+  /// 下载失败重试一次：服务端偶发 503 / 连接被掐断时，隔一下再试基本能成
+  Future<File> _fetchWithRetry(String url) async {
+    try {
+      return await ImageDiskCache.fetch(url, key: widget.cacheKey);
+    } catch (_) {
+      await Future.delayed(const Duration(milliseconds: 400));
+      return ImageDiskCache.fetch(url, key: widget.cacheKey);
     }
   }
 
@@ -526,7 +545,7 @@ class _GridThumbState extends State<GridThumb> {
     }
     final future = _inflight.putIfAbsent(
       uri,
-      () => FileApi.getThumbnailUrl(uri).then((u) {
+      () => _fetchThumbUrl(uri).then((u) {
         _inflight.remove(uri);
         if (u != null && u.isNotEmpty) _cache[uri] = u;
         return u;
@@ -539,6 +558,19 @@ class _GridThumbState extends State<GridThumb> {
     final url = await future;
     if (mounted && url != null && url.isNotEmpty) {
       setState(() => _url = url);
+    }
+  }
+
+  /// 取缩略图直链，失败重试一次。
+  ///
+  /// 服务端现场转码缩略图时并发一高就会返回 503，一次性放弃的话
+  /// 这张图在本次会话里就永远是类型图标了；退一步重试，绝大多数能补回来。
+  Future<String?> _fetchThumbUrl(String uri) async {
+    try {
+      return await FileApi.getThumbnailUrl(uri);
+    } catch (_) {
+      await Future.delayed(const Duration(milliseconds: 400));
+      return FileApi.getThumbnailUrl(uri);
     }
   }
 
@@ -555,6 +587,7 @@ class _GridThumbState extends State<GridThumb> {
       borderRadius: BorderRadius.circular(widget.borderRadius),
       child: CachedImage(
         url: url,
+        cacheKey: 'thumb:${widget.file.path}',
         width: widget.size,
         height: widget.size,
         fit: BoxFit.cover,

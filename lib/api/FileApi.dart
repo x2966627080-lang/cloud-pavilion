@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/exception/DebugReportException.dart';
 import 'package:cloudpavilion/exception/LockConflictException.dart';
+import 'package:cloudpavilion/util/AsyncGate.dart';
 import 'package:cloudpavilion/util/DioUtil.dart';
 import 'package:cloudpavilion/util/SpUtils.dart';
 import 'package:cloudpavilion/util/TimeFlowDecoder.dart';
@@ -277,6 +278,11 @@ class FileApi {
     invalidateListCache();
   }
 
+  /// 缩略图接口是「一张图一次请求」，一屏几十张如果全放出去，服务端要同时
+  /// 现场转码几十张图，排不过来就返回 503（网页端缩略图大面积空白的成因），
+  /// 客户端也会互相抢带宽。这里限并发 6，总耗时反而更短。
+  static final AsyncGate _thumbGate = AsyncGate(6);
+
   /// 获取图片缩略图 URL
   /// 自动处理混淆 URL 解码与相对路径补全；非图片或失败时返回 null。
   /// 缩略图直链带有效期（默认 1 小时）：持久化复用同一 URL，
@@ -287,8 +293,10 @@ class FileApi {
     final cached = _readUrlCache(key);
     if (cached != null) return cached;
 
-    var result = await DioUtil().request('/api/v4/file/thumb',
-        method: DioMethod.get, params: {'uri': uri});
+    var result = await _thumbGate.run(() => DioUtil().request(
+        '/api/v4/file/thumb',
+        method: DioMethod.get,
+        params: {'uri': uri}));
     final data = result['data'];
     if (data == null) return null;
     var url = data['url']?.toString() ?? '';
