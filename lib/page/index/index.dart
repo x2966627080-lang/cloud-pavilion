@@ -201,6 +201,9 @@ class _IndexState extends State<Index>
 
   /// 上传任务结束时刷新当前目录列表
   void _onUploadChanged() {
+    // 当前目录新增了文件：它在父目录里的格子（文件夹预览）也要重取
+    FolderPreviewService.instance.invalidate(
+        _folderStack.isEmpty ? FileApi.myRootUri : _folderStack.last.path);
     if (mounted) _refresh();
   }
 
@@ -762,9 +765,7 @@ class _IndexState extends State<Index>
     final menu = parent == null ? FileApi.myRootUri : parent.path;
     // 从某个文件夹退出来：它的「里面有什么」可能已经变了（上传/删除/新建），
     // 父目录里那个格子要重取一次预览
-    if (_folderStack.isNotEmpty) {
-      FolderPreviewService.instance.invalidate(_folderStack.last.path);
-    }
+    _invalidateLeavingFolders(_folderStack.length - 1);
     _changeDir(menu, dir: -1, apply: () => _folderStack.removeLast());
   }
 
@@ -805,9 +806,23 @@ class _IndexState extends State<Index>
     if (index == _folderStack.length) return;
     final target = index == 0 ? null : _folderStack[index - 1];
     final menu = target == null ? FileApi.myRootUri : target.path;
-    // 面包屑只会往上跳，所以永远是「向右翻」
+    // 面包屑只会往上跳，所以永远是「向右翻」。这里一次可能跨好几层，
+    // 被跳过的每一层都要让预览失效，否则父目录的格子会继续显示
+    // 已经删掉的图片（以前只在「返回键」那条路径上做了失效）。
+    _invalidateLeavingFolders(index);
     _changeDir(menu,
         dir: -1, apply: () => _folderStack.removeRange(index, _folderStack.length));
+  }
+
+  /// 离开 `from` 及其之后的所有目录：它们的「里面有什么」需要重新取。
+  ///
+  /// 只是清缓存（[FolderPreviewService.invalidate] 在格子不在屏幕上时不会
+  /// 发请求），所以一次清几层也不会有额外开销。
+  void _invalidateLeavingFolders(int from) {
+    if (from < 0) return;
+    for (var i = from; i < _folderStack.length; i++) {
+      FolderPreviewService.instance.invalidate(_folderStack[i].path);
+    }
   }
 
   /// 持久化面包屑栈（保存 {name, path} 列表，重启后恢复）

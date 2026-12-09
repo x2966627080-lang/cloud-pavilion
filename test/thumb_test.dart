@@ -238,20 +238,23 @@ void main() {
           lessThanOrEqualTo(ThumbService.maxConcurrent));
     });
 
-    test('换目录时还没开始的预览会被作废，不留「加载中」', () async {
+    test('换目录作废后不会卡在「加载中」，会按新代际重新取', () async {
       FolderPreviewService.lister = (uri) async => <FileItemModel>[
             file('x.png'),
           ];
       ThumbService.source = FakeSource(delay: const Duration(milliseconds: 400));
       const uri = 'cloudreve://my/f';
       final l = FolderPreviewService.instance.watch(uri);
+      watchIt(l); // 这张格子还在屏幕上
       FolderPreviewService.instance.ensure(uri);
       await until(() => l.value.loading);
 
       FolderPreviewService.instance.bumpEpoch();
+      // 这张格子还在屏幕上（有订阅），所以作废之后应该自己重取，
+      // 而不是把「加载中」永远挂着、或者留一个空预览再也没人管。
       await until(() => l.value.ready, ms: 8000);
-      expect(l.value.kids, isEmpty);
       expect(l.value.loading, isFalse, reason: '不能停在加载中');
+      expect(l.value.kids, isNotEmpty, reason: '仍在屏幕上就该重新取到图');
     });
   });
 

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/exception/DebugReportException.dart';
 import 'package:cloudpavilion/exception/LockConflictException.dart';
+import 'package:cloudpavilion/thumb/FolderRevision.dart';
 import 'package:cloudpavilion/util/AsyncGate.dart';
 import 'package:cloudpavilion/util/DioUtil.dart';
 import 'package:cloudpavilion/util/SpUtils.dart';
@@ -242,6 +243,8 @@ class FileApi {
         method: DioMethod.post,
         data: {'uri': uri, 'type': type, 'err_on_conflict': errOnConflict});
     invalidateListCache();
+    // 所在目录多了一个条目：父目录的「里面有什么」要重取
+    FolderRevision.bumpForUris([uri]);
   }
 
   /// 新建文件夹。
@@ -262,6 +265,8 @@ class FileApi {
     await DioUtil().request('/api/v4/file/rename',
         method: DioMethod.post, data: {'uri': uri, 'new_name': newName});
     invalidateListCache();
+    // 改名后旧文件多不在候选里，但同目录其它文件的顺序会变，一并重取
+    FolderRevision.bumpForUris([uri]);
   }
 
   /// 删除（默认进回收站；skipSoftDelete=true 为彻底删除）
@@ -281,6 +286,9 @@ class FileApi {
       rethrow;
     }
     invalidateListCache();
+    // 删掉的文件可能正是文件夹图标上那四张小图：所在目录必须失效，
+    // 否则父目录的格子会一直显示已经不存在的图（用户报的就是这个）
+    FolderRevision.bumpForUris(uris);
   }
 
   /// 强制解锁被占用的文件（Cloudreve 锁冲突 40073 场景，token 取自冲突响应）
@@ -309,6 +317,9 @@ class FileApi {
         method: DioMethod.post,
         data: {'uris': uris, 'dst': dst, 'copy': copy});
     invalidateListCache();
+    // 源目录少了几项、目标目录多了几项，两边都要重取
+    FolderRevision.bumpForUris(uris);
+    FolderRevision.bump(dst);
   }
 
   /// 缩略图直链接口的并发上限。
@@ -404,6 +415,7 @@ class FileApi {
     await DioUtil().request('/api/v4/file/restore',
         method: DioMethod.post, data: {'uris': uris});
     invalidateListCache();
+    FolderRevision.bumpForUris(uris);
   }
 
   /// 获取下载/预览临时直链（无需认证头即可访问）

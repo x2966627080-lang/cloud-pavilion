@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
+import 'package:cloudpavilion/thumb/FolderRevision.dart';
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/model/UploadTaskModel.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
@@ -454,6 +455,8 @@ class UploadManager extends ChangeNotifier {
       task.clearResumeContext();
       // 上传完成：文件列表缓存失效，返回目录时可见新文件
       FileApi.invalidateListCache();
+      // 目标目录多了这张图：它的文件夹预览（父目录里那个格子）要重取
+      FolderRevision.bump(FolderRevision.parentOf(task.uri));
     } on DioException catch (e) {
       if (CancelToken.isCancel(e)) {
         task.status = UploadStatus.paused;
