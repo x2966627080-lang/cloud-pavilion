@@ -213,15 +213,28 @@ class _ThumbEntry {
   // ---- 文件夹：里面有什么 ----
 
   Future<void> _loadFolder() async {
+    // 记下代际：如果中途用户进了别的目录，这批预览就没意义了，直接让位
+    final epoch = ThumbLoader.previewEpoch;
     try {
       final uris = await FolderPreview.of(uri)
-          .timeout(const Duration(seconds: 15), onTimeout: () => <String>[]);
+          .timeout(const Duration(seconds: 40), onTimeout: () => <String>[]);
+      if (epoch != ThumbLoader.previewEpoch) {
+        state.value = const ThumbState(kids: <Uint8List>[], progress: 1);
+        return;
+      }
       if (uris.isEmpty) {
         state.value = const ThumbState(kids: <Uint8List>[], progress: 1);
         return;
       }
-      final got = await Future.wait(uris.take(4).map((u) => ThumbLoader.load(u)
-          .timeout(const Duration(seconds: 15), onTimeout: () => null)));
+      final got = await Future.wait(uris.take(4).map((u) => ThumbLoader.load(
+            u,
+            lowPriority: true,
+            epoch: epoch,
+          )));
+      if (epoch != ThumbLoader.previewEpoch) {
+        state.value = const ThumbState(kids: <Uint8List>[], progress: 1);
+        return;
+      }
       final out = got
           .whereType<Uint8List>()
           .where((b) => b.isNotEmpty)
@@ -292,6 +305,9 @@ class ThumbStore {
   static void ensure(String uri, {bool isDir = false, bool force = false}) {
     _entry(uri, isDir: isDir).ensure(force: force);
   }
+
+  /// 换目录：作废还没开始做的文件夹预览任务
+  static void bumpPreviewEpoch() => ThumbLoader.bumpPreviewEpoch();
 
   /// 目录内容变了：让该文件夹的预览重取
   static void invalidateFolder(String uri) {

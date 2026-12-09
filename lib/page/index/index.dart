@@ -659,6 +659,9 @@ class _IndexState extends State<Index>
       final data = await FileApi.listFiles(menu,
           orderBy: _orderBy, orderDirection: _orderDirection);
       if (!mounted) return;
+      // 新目录已就绪：上一个目录还没开始做的文件夹预览任务全部作废，
+      // 别让它们跟当前目录的缩略图抢通道
+      ThumbStore.bumpPreviewEpoch();
       final page = FileListPage.fromData(data);
       setState(() {
         currentList = page.items;

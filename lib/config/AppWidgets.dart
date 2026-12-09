@@ -720,6 +720,9 @@ class GridThumb extends StatefulWidget {
 class _GridThumbState extends State<GridThumb> {
   String get _uri => widget.file.path;
 
+  /// 已经补推过几次（防止某个状态反复重建时无限重推）
+  int _kicks = 0;
+
   @override
   void initState() {
     super.initState();
@@ -732,6 +735,7 @@ class _GridThumbState extends State<GridThumb> {
     // 列表复用 State 换成了另一个文件：重新推一次（幂等）
     if (oldWidget.file.path != widget.file.path ||
         oldWidget.file.isDir != widget.file.isDir) {
+      _kicks = 0;
       _kick();
     }
   }
@@ -828,6 +832,19 @@ class _GridThumbState extends State<GridThumb> {
     return ValueListenableBuilder<ThumbState>(
       valueListenable: ThumbStore.watch(_uri, isDir: isDir),
       builder: (context, st, _) {
+        // 兜底：既没图、也不在加载中 —— 说明它掉出了「有人在负责」的状态
+        // （内存淘汰把字节丢了、目录预览被换目录作废、或第一轮没起来）。
+        // 这种情况下补推一次，绝不允许「什么都不发生」地停在图标上。
+        if (!st.done &&
+            !st.loading &&
+            _kicks < 3 &&
+            !ThumbDiag.reasons.containsKey(_uri)) {
+          _kicks++;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            ThumbStore.ensure(_uri, isDir: isDir);
+          });
+        }
         if (isDir) {
           // 太小的格子（列表行 44px）四宫格只会糊成一团，还是画图标
           final kids = widget.size >= 56 ? st.kids : const <Uint8List>[];

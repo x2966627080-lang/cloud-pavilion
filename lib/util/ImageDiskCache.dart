@@ -80,7 +80,8 @@ class ImageDiskCache {
   /// 排队节奏上。放宽到 10 并发、去掉间隔，接近浏览器对同一域名的并发水平。
   /// 同时下载数。服务端（自建、可能跑在机械硬盘上）更怕并发压满，
   /// 6 个足够让首屏一张张出图；排队不设上限，等多久都行。
-  static final AsyncGate _gate = AsyncGate(6, queueTimeout: null);
+  /// 略大于上层并发（6 + 预览 2），保证下载不会在上层已经排队后又等一次
+  static final AsyncGate _gate = AsyncGate(10, queueTimeout: null);
 
   static Future<Directory> dir() {
     return _dirFuture ??= () async {

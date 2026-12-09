@@ -21,17 +21,26 @@ import 'package:cloudpavilion/util/ImageDiskCache.dart';
 class ThumbLoader {
   ThumbLoader._();
 
-  /// 同时进行的「取直链 + 下载」任务数。
+  /// **可见格子专用**通道（网格 / 列表里你正在看的那几张）。
   ///
-  /// 从 6 提到 10：进出目录时上一个目录可能还有几张在飞（它们不会因为页面
-  /// 销毁而中止），6 个名额被占满时新目录的图就要在队列里干等 —— 表现就是
-  /// 「刚进文件夹一片图标，过几秒/切一下视图才出来」。多给几个名额后，
-  /// 新目录的图基本能立刻拿到名额。
+  /// 服务端弱（自建 / 机械硬盘）就别一次压十个，6 个让它一张张来；
+  /// 排队不设上限，等多久都行。
   ///
-  /// 排队上限也收紧到 8 秒：等太久不如早点失败、交给下一轮重试。
-  /// 同时在飞的任务数。服务端弱（自建 / 机械硬盘）就别一次压十个，
-  /// 6 个让它一张张来；排队**不设上限**，等多久都行。
+  /// 为什么必须和文件夹预览分开：上方目录里几十个文件夹，每个都要取 4 张
+  /// 「里面有什么」的预览，那是几十上百个任务。以前它们和格子共用一条队列，
+  /// 一进子目录，格子就排在那一大串后面干等 —— 表现就是「父目录的四宫格
+  /// 都出来了，点进去一张都不加载」。现在预览走下面的 [previewGate]，
+  /// 再怎么排也挤不到可见格子。
   static final AsyncGate _gate = AsyncGate(6, queueTimeout: null);
+
+  /// 文件夹预览专用（低优先级）：2 个并发慢慢来，占不到格子的名额
+  static final AsyncGate previewGate = AsyncGate(2, queueTimeout: null);
+
+  /// 预览任务代际：一换目录就 +1。还在队列里没开始做的预览直接作废，
+  /// 不用再为已经看不见的文件夹去骚扰服务端。
+  static int _previewEpoch = 0;
+  static int get previewEpoch => _previewEpoch;
+  static void bumpPreviewEpoch() => _previewEpoch++;
 
   /// 内存缓存（插入序 = LRU 近似），按总字节数封顶
   static final Map<String, Uint8List> _mem = {};
@@ -71,6 +80,10 @@ class ThumbLoader {
     void Function(int received, int? total)? onProgress,
     void Function(String reason)? onFail,
     bool force = false,
+    /// 低优先级（文件夹预览用）：走独立通道，且换目录后可以整批作废
+    bool lowPriority = false,
+    /// 预览任务的代际快照；与当前代际不一致就说明已经不看了，直接放弃
+    int? epoch,
   }) {
     if (uri.isEmpty) return Future.value(null);
     if (!force) {
@@ -83,20 +96,27 @@ class ThumbLoader {
       final old = _mem.remove(uri);
       if (old != null) _memBytes -= old.length;
     }
-    final running = _inflight[uri];
+    // 在途表按优先级分开存：网格和预览对同一个 URI 各算各的。
+    //
+    // 合在一起会有个很隐蔽的坑：父目录里「文件夹四宫格」的预览请求，取的正是
+    // 子目录里那几个文件的缩略图；点进去后网格项 join 了这条低优先级的在途
+    // Future，于是也跟着排在预览的慢队列里，甚至被「换目录作废」连带取消，
+    // 表现就是「四宫格都有图，点进去一张都不加载」。
+    final flightKey = lowPriority ? 'p|$uri' : 'h|$uri';
+    final running = _inflight[flightKey];
     if (running != null) return running;
 
+    final ep = lowPriority ? (epoch ?? _previewEpoch) : -1;
+    final gate = lowPriority ? previewGate : _gate;
+
     late final Future<Uint8List?> f;
-    // 兜底超时：闸门排队 + 下载最长给 25 秒。超时这条在途记录必须清掉，
-    // 否则后面每一次请求都会拿到这个已经死掉的 Future，这个 URI 就永久卡住
-    // （「退出重进也不行」的那种）。
     // 这里**不加总时长超时**：慢是允许的，只有「连接真的不动了」才失败，
     // 那个判断在下载层（卡死看门狗）和接口层（Dio 超时）各自负责。
-    f = _gate
-        .run(() => _fetch(uri, onProgress, onFail))
+    f = gate
+        .run(() => _fetch(uri, onProgress, onFail, ep))
         .catchError((Object _) => null)
-        .whenComplete(() => _inflight.remove(uri));
-    _inflight[uri] = f;
+        .whenComplete(() => _inflight.remove(flightKey));
+    _inflight[flightKey] = f;
     return f;
   }
 
@@ -105,7 +125,10 @@ class ThumbLoader {
     String uri,
     void Function(int received, int? total)? onProgress,
     void Function(String reason)? onFail,
+    int epoch,
   ) async {
+    // 预览任务：轮到它时已经换目录了，直接让位（不发请求、不占带宽）
+    if (epoch >= 0 && epoch != _previewEpoch) return null;
     final key = 'thumb:$uri';
 
     // 1) 磁盘命中（重进目录 / 切视图都不必走网络）
@@ -136,7 +159,8 @@ class ThumbLoader {
       return null;
     }
 
-    // 3) 下载
+    // 3) 下载（再确认一次代际，排队期间可能已经换目录了）
+    if (epoch >= 0 && epoch != _previewEpoch) return null;
     try {
       final file = await ImageDiskCache.fetch(
         url,
@@ -199,7 +223,8 @@ class ThumbLoader {
   /// 请求本身没法强杀（可能在闸门里排着），但必须把「在途」这条记录摘掉：
   /// 否则后续每次 load 都会直接拿到那个可能永远不完成的 Future。
   static void abandon(String uri) {
-    _inflight.remove(uri);
+    _inflight.remove('h|$uri');
+    _inflight.remove('p|$uri');
   }
 
   /// 切账号 / 清缓存时整体重置

@@ -316,7 +316,9 @@ class FileApi {
   ///
   /// 现在与网页端对齐：同时放 10 个，不做匀速间隔。直链接口本身很轻
   /// （命中缓存时 20ms 级），真正的重活在后面拉图那一步。
-  static final AsyncGate _thumbGate = AsyncGate(6, queueTimeout: null);
+  /// 比上层（ThumbLoader 可见格子 6 + 预览 2）略大，避免「外层拿到名额、
+  /// 内层又排队」的双重阻塞 —— 两层都排到时，一次卡顿会同时冻住两条通道。
+  static final AsyncGate _thumbGate = AsyncGate(10, queueTimeout: null);
 
   /// 缩略图接口自身的超时：服务端现场转码偶发卡住，默认 60 秒会把闸门名额
   /// 占死一分钟，后面的图全部排队失败。这里收紧到 15 秒，卡住就放弃重试。
@@ -324,7 +326,10 @@ class FileApi {
   /// 某个目录时服务端要一张张生成，15 秒根本不够 —— 客户端先放弃，用户再进
   /// 一次却「瞬间」出来，因为那时服务端已经转好并缓存了。这里放宽到 60 秒：
   /// 界面上有进度线在走，等得住；提前放弃只会白白制造一次失败。
-  static const Duration _thumbTimeout = Duration(minutes: 5);
+  /// 服务端现场转码要时间，但也不能给到 5 分钟：真卡住时会把名额占太久，
+  /// 界面看起来就是「一张都不加载」。120 秒足够慢速机械硬盘转一张缩略图，
+  /// 超时后交给无限重试（服务端转完缓存后，重试必然命中）。
+  static const Duration _thumbTimeout = Duration(seconds: 120);
 
   /// 缩略图直链的复用期。
   ///
