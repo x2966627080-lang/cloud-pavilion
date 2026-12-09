@@ -11,6 +11,7 @@ import 'package:cloudpavilion/api/ShareApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
+import 'package:cloudpavilion/page/preview/PdfDocumentView.dart';
 import 'package:cloudpavilion/page/tools/ShareSheet.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
 import 'package:cloudpavilion/util/LocalFileActions.dart';
@@ -137,6 +138,7 @@ class _PreviewPageState extends State<PreviewPage> {
   String get _ext => _current.name.split('.').last.toLowerCase();
   bool get _isImage => _imageExts.contains(_ext);
   bool get _isVideo => _videoExts.contains(_ext);
+  bool get _isPdf => _ext == 'pdf';
   bool get _hasSiblings => _items.length > 1;
 
   /// 获取文件预览地址（带缓存）
@@ -660,6 +662,8 @@ class _PreviewPageState extends State<PreviewPage> {
       child = _buildVideoPage(item);
     } else if (_textExts.contains(ext)) {
       child = _buildTextViewer(item);
+    } else if (ext == 'pdf') {
+      child = PdfDocumentView(key: ValueKey(item.path), item: item);
     } else {
       child = Center(
         child: Text('暂不支持该类型预览，请下载后查看',
@@ -1088,14 +1092,14 @@ class _PreviewPageState extends State<PreviewPage> {
           label: '下载',
           onTap: _downloadCurrent,
         ),
-        if (_isImage || _isVideo) ...[
+        if (_isImage || _isVideo || _isPdf) ...[
           _PreviewAction(
             icon: Icons.share_outlined,
             label: '分享',
             onTap: _shareCurrent,
           ),
           // 「分享」是生成链接，「发送」是把文件本身交给别的 App
-          if (_isImage)
+          if (_isImage || _isPdf)
             _PreviewAction(
               icon: Icons.send_rounded,
               label: _sendingFile ? '准备中' : '发送',

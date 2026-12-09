@@ -62,6 +62,18 @@ class _IndexState extends State<Index>
   int _totalItems = 0;
   /// 是否正在加载下一页（防重复触发）
   bool _loadingMore = false;
+  /// 续页失败（服务端 5xx / 断网）：停下自动续拉，改成页脚「点击重试」
+  bool _loadMoreFailed = false;
+  /// 上次续页失败时间，用于冷却，避免一失败就疯狂重试
+  DateTime? _loadMoreFailedAt;
+
+  /// 目录切换动画：每次换目录 serial +1（AnimatedSwitcher 的 key），
+  /// dir 为 +1 表示进入更深一层（新页从右侧推入，旧页向左退出），
+  /// -1 表示返回上一层（方向相反）。
+  int _navSerial = 0;
+  int _navDir = 1;
+  /// 正在切换目录（请求中）：顶栏下方显示一条细进度条，先把反馈给出去
+  bool _dirLoading = false;
 
   /// 是否还有更多文件可加载
   bool get _hasMore => _nextToken.isNotEmpty;
@@ -180,12 +192,37 @@ class _IndexState extends State<Index>
               child: _buildHeader(),
             ),
           ),
+          // 目录切换中：顶栏下一条 2px 进度线，点击后立刻有反馈
+          SizedBox(
+            height: 2,
+            child: _dirLoading
+                ? LinearProgressIndicator(
+                    minHeight: 2,
+                    backgroundColor: Colors.transparent,
+                    color: AppColors.primary,
+                  )
+                : const SizedBox.shrink(),
+          ),
           Expanded(
             child: RefreshIndicator(
               onRefresh: _refresh,
               child: NotificationListener<ScrollNotification>(
                 onNotification: _onScroll,
-                child: CustomScrollView(
+                // 换目录时整页做横向翻页：进入子目录向左推，返回上一层向右推
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 300),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  layoutBuilder: (current, previous) => Stack(
+                    alignment: Alignment.topCenter,
+                    children: [
+                      ...previous,
+                      if (current != null) current,
+                    ],
+                  ),
+                  transitionBuilder: _dirTransition,
+                  child: CustomScrollView(
+                key: ValueKey<String>('dir-$_navSerial'),
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
                   if (currentList.isNotEmpty)
@@ -280,8 +317,24 @@ class _IndexState extends State<Index>
                         ),
                       ),
                     ),
-                  // 底部加载指示：还有下一页时展示，滚动到底自动续拉
-                  if (_hasMore)
+                  // 底部续页状态：失败时给出「点击重试」，不再无限自动重试
+                  if (_loadMoreFailed)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 18),
+                        child: Center(
+                          child: TextButton.icon(
+                            onPressed: _retryLoadMore,
+                            icon: Icon(Icons.refresh_rounded,
+                                size: 16, color: AppColors.primary),
+                            label: Text('加载失败，点这里重试',
+                                style: TextStyle(
+                                    fontSize: 13, color: AppColors.primary)),
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (_hasMore)
                     const SliverToBoxAdapter(
                       child: Padding(
                         padding: EdgeInsets.symmetric(vertical: 16),
@@ -296,7 +349,8 @@ class _IndexState extends State<Index>
                     ),
                 ],
               ),
-              ),
+            ),
+            ),
             ),
           ),
         ],
@@ -313,6 +367,31 @@ class _IndexState extends State<Index>
               child: const Icon(Icons.add, size: 26),
             ),
       bottomNavigationBar: selectionMode ? buildActionBar() : null,
+    );
+  }
+
+  /// 目录切换的横向翻页过渡
+  ///
+  /// [animation] 对「新页」是 0→1、对「旧页」是 1→0；靠 key 是否等于当前
+  /// [_navSerial] 区分。进入子目录时新页从右侧推入、旧页向左退开（观感是
+  /// 整页向左翻），返回上一层时方向相反。
+  Widget _dirTransition(Widget child, Animation<double> animation) {
+    final key = child.key;
+    final incoming = key is ValueKey<String> && key.value == 'dir-$_navSerial';
+    // +1：向左翻；-1：向右翻
+    final dx = _navDir >= 0 ? 1.0 : -1.0;
+    final begin = incoming ? Offset(dx, 0) : Offset(-dx * 0.28, 0);
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return SlideTransition(
+      position: Tween<Offset>(begin: begin, end: Offset.zero).animate(curved),
+      child: FadeTransition(
+        opacity: Tween<double>(begin: 0.35, end: 1).animate(curved),
+        child: child,
+      ),
     );
   }
 
@@ -543,47 +622,52 @@ class _IndexState extends State<Index>
 
   void inDir(FileItemModel obj) async {
     if (!obj.isDir) return;
-    await SpUtils.setString('currentMenu', obj.path);
+    _changeDir(obj.path, dir: 1, apply: () => _folderStack.add(obj));
+  }
+
+  /// 切换目录的统一入口：先给「正在加载」的反馈，拿到数据后再播横向翻页动画。
+  ///
+  /// [dir] 为 +1 表示进入更深一层（新页从右侧推入、当前页向左退出，观感就是
+  /// 「整页向左翻」），-1 表示返回上一层（方向相反）。
+  Future<void> _changeDir(
+    String menu, {
+    required int dir,
+    VoidCallback? apply,
+  }) async {
+    if (_dirLoading) return;
+    setState(() {
+      _dirLoading = true;
+      _loadMoreFailed = false;
+    });
+    await SpUtils.setString('currentMenu', menu);
     try {
-      final data = await FileApi.listFiles(obj.path,
+      final data = await FileApi.listFiles(menu,
           orderBy: _orderBy, orderDirection: _orderDirection);
       if (!mounted) return;
       final page = FileListPage.fromData(data);
       setState(() {
-        _folderStack.add(obj);
+        apply?.call();
         currentList = page.items;
         _nextToken = page.nextToken;
         _totalItems = page.totalItems;
+        _dirLoading = false;
+        _navDir = dir;
+        _navSerial++;
       });
       _saveFolderStack();
     } catch (e) {
+      if (mounted) setState(() => _dirLoading = false);
       _showLoadError(e);
     }
   }
 
-  /// 返回上级目录
+  /// 返回上级目录：整页向右翻出
   void _goUp() {
-    if (_folderStack.isEmpty) return;
-    final parent = _folderStack.length > 1
-        ? _folderStack[_folderStack.length - 2]
-        : null;
-    _folderStack.removeLast();
+    if (_folderStack.isEmpty || _dirLoading) return;
+    final parent =
+        _folderStack.length > 1 ? _folderStack[_folderStack.length - 2] : null;
     final menu = parent == null ? FileApi.myRootUri : parent.path;
-    SpUtils.setString('currentMenu', menu);
-    FileApi.listFiles(menu,
-            orderBy: _orderBy, orderDirection: _orderDirection)
-        .then((data) {
-      if (!mounted) return;
-      final page = FileListPage.fromData(data);
-      setState(() {
-        currentList = page.items;
-        _nextToken = page.nextToken;
-        _totalItems = page.totalItems;
-      });
-    }).catchError((Object e) {
-      _showLoadError(e);
-    });
-    _saveFolderStack();
+    _changeDir(menu, dir: -1, apply: () => _folderStack.removeLast());
   }
 
   /// 面包屑导航（置于头部，每段可点击跳转；根目录显示「我的存储」）
@@ -622,23 +706,10 @@ class _IndexState extends State<Index>
     if (index < 0 || index > _folderStack.length) return;
     if (index == _folderStack.length) return;
     final target = index == 0 ? null : _folderStack[index - 1];
-    _folderStack.removeRange(index, _folderStack.length);
     final menu = target == null ? FileApi.myRootUri : target.path;
-    SpUtils.setString('currentMenu', menu);
-    FileApi.listFiles(menu,
-            orderBy: _orderBy, orderDirection: _orderDirection)
-        .then((data) {
-      if (!mounted) return;
-      final page = FileListPage.fromData(data);
-      setState(() {
-        currentList = page.items;
-        _nextToken = page.nextToken;
-        _totalItems = page.totalItems;
-      });
-    }).catchError((Object e) {
-      _showLoadError(e);
-    });
-    _saveFolderStack();
+    // 面包屑只会往上跳，所以永远是「向右翻」
+    _changeDir(menu,
+        dir: -1, apply: () => _folderStack.removeRange(index, _folderStack.length));
   }
 
   /// 持久化面包屑栈（保存 {name, path} 列表，重启后恢复）
@@ -684,6 +755,7 @@ class _IndexState extends State<Index>
         currentList = page.items;
         _nextToken = page.nextToken;
         _totalItems = page.totalItems;
+        _loadMoreFailed = false;
       });
     } catch (e) {
       _showLoadError(e);
@@ -695,7 +767,7 @@ class _IndexState extends State<Index>
   /// Cloudreve V4 默认游标分页，翻页靠 [_nextToken]；末页时 [_nextToken]
   /// 为空串，直接短路。
   Future<void> _loadMore() async {
-    if (_loadingMore || !_hasMore) return;
+    if (_loadingMore || _dirLoading || !_hasMore || _loadMoreFailed) return;
     _loadingMore = true;
     try {
       String menu = await SpUtils.getString('currentMenu');
@@ -712,19 +784,27 @@ class _IndexState extends State<Index>
         currentList = [...currentList, ...page.items];
         _nextToken = page.nextToken;
         _totalItems = page.totalItems;
+        _loadMoreFailed = false;
       });
       // 服务端返回空页但仍有 token：防止无限续拉，视为末页
       if (page.items.isEmpty) {
         setState(() => _nextToken = '');
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(appSnack('加载更多失败：${errorText(e, '请重试')}'));
-      }
+      // 续页失败不再弹 snackbar（下拉时连着弹，很吵）也不再自动重试，
+      // 改成列表底部的「加载失败，点这里重试」
+      _loadMoreFailedAt = DateTime.now();
+      if (mounted) setState(() => _loadMoreFailed = true);
     } finally {
       _loadingMore = false;
     }
+  }
+
+  /// 手动重试续页（点页脚）
+  void _retryLoadMore() {
+    if (_loadingMore) return;
+    setState(() => _loadMoreFailed = false);
+    _loadMore();
   }
 
   /// 列表加载失败提示（如登录态失效 / 网络异常），不打断页面状态
@@ -735,8 +815,16 @@ class _IndexState extends State<Index>
   }
 
   /// 滚动到底部时自动加载下一页
+  ///
+  /// 只在「确实能滚动」且滚到接近底部时才续页：列表短到无法滚动时
+  /// [ScrollMetrics.extentAfter] 恒为 0，以前下拉刷新产生的每一条滚动通知
+  /// 都会去打一次下一页接口，服务端扛不住就返回 503，界面一直弹
+  /// 「加载更多失败」。现在短列表根本不会触发续页，失败后也停下自动重试。
   bool _onScroll(ScrollNotification n) {
-    if (n.metrics.extentAfter < 400) _loadMore();
+    if (_dirLoading || _loadingMore || _loadMoreFailed) return false;
+    if (n.metrics.maxScrollExtent <= 0) return false;
+    if (n.metrics.extentAfter >= 400) return false;
+    _loadMore();
     return false;
   }
 
