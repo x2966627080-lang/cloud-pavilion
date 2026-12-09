@@ -11,9 +11,20 @@ import 'package:cloudpavilion/util/AsyncGate.dart';
 /// （默认才 200 个、30 天），撑不到 5G；而且外部删文件会留下失效索引，
 /// 下次命中会拿到一个不存在的 File，缩略图就变成破图。
 ///
-/// 这里自己管目录（`<cache>/cpimg`）：文件名 = URL 的 64 位哈希（FNV-1a），
+/// 这里自己管目录（`<cache>/cpimg`）：文件名 = key 的 64 位哈希（FNV-1a），
 /// 读命中直接给文件，未命中才下载；每次下载后检查总大小，**超过 5GB 就按
 /// 写入时间从旧到新删到 4GB**，保证「一直缓存、顶到 5G 回落到 4G」。
+///
+/// 三个容易踩的坑（曾经导致「一屏缩略图全部不出来 / 列表卡住」）：
+/// 1. **每个请求都要有硬超时**。HttpClient 的 connectionTimeout 只管建连，
+///    body 读到一半卡住是没有任何超时的，几个卡死的连接就能把闸门名额占满，
+///    此后所有图片永久排队；
+/// 2. **落盘前必须校验是不是图片**。网关偶尔会以 200 返回一段 HTML 错误页，
+///    按旧逻辑会当成图片存进缓存，之后每次都命中这个「假图片」，
+///    解码失败又不删，这张图就永远显示不出来；
+/// 3. **不能每下载一张就扫一遍缓存目录**。缓存上万个文件时，一次全目录
+///    stat 就是上万次系统调用，几十张图同时落盘会把界面拖到卡顿。
+///    改成内存记账，只在超过上限时才真正清理，且限制清理频率。
 class ImageDiskCache {
   ImageDiskCache._();
 
@@ -26,9 +37,19 @@ class ImageDiskCache {
   static const String _dirName = 'cpimg';
   static const String _partSuffix = '.part';
 
+  /// 单张图片的整体下载上限（建连 + 首字节 + 读完）；超时即中止连接
+  static const Duration _connectTimeout = Duration(seconds: 12);
+  static const Duration _responseTimeout = Duration(seconds: 15);
+  static const Duration _bodyTimeout = Duration(seconds: 30);
+
   static Directory? _dir;
   static final Map<String, Future<File>> _inflight = {};
   static bool _trimming = false;
+  static int _lastTrimAt = 0;
+
+  /// 缓存目录当前占用的字节数（内存记账，避免每次落盘都全目录扫描）
+  static int _totalBytes = 0;
+  static Future<void>? _sizeLoad;
 
   /// 复用一个 HttpClient：每个请求新建 client 会重新做一次 TCP + TLS 握手，
   /// 一屏缩略图就是几十次握手，在移动网络下非常致命。
@@ -36,9 +57,9 @@ class ImageDiskCache {
   static HttpClient? _client;
 
   static HttpClient get _http => _client ??= HttpClient()
-    ..connectionTimeout = const Duration(seconds: 15)
+    ..connectionTimeout = _connectTimeout
     ..idleTimeout = const Duration(seconds: 45)
-    ..maxConnectionsPerHost = 6
+    ..maxConnectionsPerHost = 8
     ..autoUncompress = true;
 
   /// 同时下载的图片数：太多会互相抢带宽、也会把服务端打爆
@@ -56,7 +77,7 @@ class ImageDiskCache {
     return d;
   }
 
-  /// 稳定哈希：同一 URL 跨进程 / 跨重启都映射到同一个文件名
+  /// 稳定哈希：同一 key 跨进程 / 跨重启都映射到同一个文件名
   static String keyOf(String url) {
     var h = 0xcbf29ce484222325;
     for (final c in url.codeUnits) {
@@ -76,9 +97,16 @@ class ImageDiskCache {
     return null;
   }
 
-  /// 未命中则下载并落盘（同一 URL 并发调用只下载一次）
-  static Future<File> fetch(String url,
-      {Map<String, String>? headers, String? key}) {
+  /// 未命中则下载并落盘（同一 key 并发调用只下载一次）
+  ///
+  /// [expectImage] 为 true 时校验文件头，不是图片（HTML 错误页等）就丢弃并抛错，
+  /// 绝不落进缓存，避免「永久破图」。
+  static Future<File> fetch(
+    String url, {
+    Map<String, String>? headers,
+    String? key,
+    bool expectImage = true,
+  }) {
     final cacheKey = key ?? url;
     return _inflight.putIfAbsent(cacheKey, () async {
       try {
@@ -96,31 +124,55 @@ class ImageDiskCache {
         await _gate.run(() async {
           final req = await client.getUrl(Uri.parse(url));
           headers?.forEach((k, v) => req.headers.set(k, v));
-          final resp = await req.close();
+          final resp = await req.close().timeout(_responseTimeout);
           if (resp.statusCode != HttpStatus.ok) {
             // 把响应体丢掉，避免连接因为没读完而无法复用
             await resp.drain<void>();
-            throw Exception('HTTP ${resp.statusCode}');
+            throw HttpStatusException(resp.statusCode);
           }
           final sink = part.openWrite();
           try {
-            await resp.forEach(sink.add);
+            // 硬超时：body 卡住时直接掐断连接，否则名额会被永久占住
+            final body = resp.forEach(sink.add).catchError((Object _) {});
+            await body.timeout(_bodyTimeout, onTimeout: () {
+              req.abort();
+              throw TimeoutException('图片下载超时', _bodyTimeout);
+            });
           } finally {
-            await sink.flush();
-            await sink.close();
+            try {
+              await sink.flush();
+            } catch (_) {}
+            try {
+              await sink.close();
+            } catch (_) {}
           }
         });
 
-        if (await part.length() == 0) {
-          await part.delete();
-          throw Exception('空文件');
+        // 校验：空文件 / 非图片（网关 200 + HTML 错误页）一律丢弃
+        final size = await part.length();
+        if (size == 0) {
+          try {
+            await part.delete();
+          } catch (_) {}
+          throw const FormatException('空文件');
+        }
+        if (expectImage && !await _looksLikeImage(part)) {
+          try {
+            await part.delete();
+          } catch (_) {}
+          throw const FormatException('不是图片数据');
         }
         if (await dest.exists()) {
-          await dest.delete();
+          final old = await dest.length().catchError((Object _) => 0);
+          try {
+            await dest.delete();
+            _totalBytes -= old;
+          } catch (_) {}
         }
         await part.rename(dest.path);
-        // 落盘后检查容量：顶到 5G 就从最旧的删到 4G（不阻塞当前图片显示）
-        unawaited(trim());
+        _totalBytes += size;
+        // 只在真的超过上限时才清理，且 30 秒内不重复扫描
+        if (_totalBytes > maxBytes) unawaited(trim());
         return dest;
       } finally {
         _inflight.remove(cacheKey);
@@ -128,11 +180,104 @@ class ImageDiskCache {
     });
   }
 
-  /// 超过 [maxBytes] 时按写入时间从旧到新删除，直到不高于 [targetBytes]
+  /// 删除某个 key 的缓存文件（缩略图直链失效 / 解码失败时用）
+  static Future<void> remove(String url, {String? key}) async {
+    try {
+      final d = await dir();
+      final f = File('${d.path}${Platform.pathSeparator}${keyOf(key ?? url)}');
+      if (await f.exists()) {
+        final old = await f.length().catchError((Object _) => 0);
+        await f.delete();
+        _totalBytes -= old;
+      }
+    } catch (_) {}
+  }
+
+  /// 读文件头判断是不是图片（JPEG / PNG / GIF / WEBP / BMP / HEIC / AVIF）
+  static Future<bool> _looksLikeImage(File f) async {
+    RandomAccessFile? raf;
+    try {
+      raf = await f.open();
+      final head = await raf.read(16);
+      if (head.length < 4) return false;
+      // JPEG
+      if (head[0] == 0xFF && head[1] == 0xD8) return true;
+      // PNG
+      if (head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E) return true;
+      // GIF
+      if (head[0] == 0x47 && head[1] == 0x49 && head[2] == 0x46) return true;
+      // BMP
+      if (head[0] == 0x42 && head[1] == 0x4D) return true;
+      // WEBP: RIFF....WEBP
+      if (head.length >= 12 &&
+          head[0] == 0x52 &&
+          head[1] == 0x49 &&
+          head[2] == 0x46 &&
+          head[3] == 0x46) {
+        return true;
+      }
+      // HEIC / AVIF: ....ftyp
+      if (head.length >= 12 &&
+          head[4] == 0x66 &&
+          head[5] == 0x74 &&
+          head[6] == 0x79 &&
+          head[7] == 0x70) {
+        return true;
+      }
+      // 其它未知头：只要不是纯文本就交给解码器兜底（有些格式前缀不固定，别误杀）
+      // 纯文本（HTML 错误页 / JSON 错误体）一律拒绝，否则会在缓存里留下
+      // 一个「永远解不开」的文件，这张图就再也显示不出来了。
+      for (var i = 0; i < head.length; i++) {
+        final b = head[i];
+        final printable = b == 0x09 || b == 0x0A || b == 0x0D ||
+            (b >= 0x20 && b <= 0x7E);
+        if (!printable) return true;
+      }
+      return false;
+    } catch (_) {
+      return true;
+    } finally {
+      try {
+        await raf?.close();
+      } catch (_) {}
+    }
+  }
+
+  /// 统计目录总大小（进程内只扫一次，之后靠内存记账）
+  static Future<int> _ensureTotalLoaded() async {
+    if (_sizeLoad != null) {
+      await _sizeLoad;
+      return _totalBytes;
+    }
+    _sizeLoad = () async {
+      try {
+        final d = await dir();
+        var total = 0;
+        await for (final e in d.list()) {
+          if (e is! File || e.path.endsWith(_partSuffix)) continue;
+          try {
+            total += await e.length();
+          } catch (_) {}
+        }
+        _totalBytes = total;
+      } catch (_) {}
+    }();
+    await _sizeLoad;
+    return _totalBytes;
+  }
+
+  /// 超过 [maxBytes] 时按写入时间从旧到新删除，直到不高于 [targetBytes]。
+  ///
+  /// 只在内存记账超过上限时调用，且 30 秒内最多真正清理一次，
+  /// 避免「每落一张图就扫一遍上万个文件」把界面拖卡。
   static Future<void> trim() async {
     if (_trimming) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastTrimAt < 30000) return;
     _trimming = true;
+    _lastTrimAt = now;
     try {
+      await _ensureTotalLoaded();
       final d = await dir();
       final entries = <({File file, int size, DateTime time})>[];
       var total = 0;
@@ -145,6 +290,7 @@ class ImageDiskCache {
           entries.add((file: e, size: st.size, time: st.modified));
         } catch (_) {}
       }
+      _totalBytes = total;
       if (total <= maxBytes) return;
       entries.sort((a, b) => a.time.compareTo(b.time));
       var current = total;
@@ -155,6 +301,7 @@ class ImageDiskCache {
           current -= it.size;
         } catch (_) {}
       }
+      _totalBytes = current;
     } catch (_) {
       // 清理失败不影响正常显示，下次再试
     } finally {
@@ -163,22 +310,7 @@ class ImageDiskCache {
   }
 
   /// 当前占用字节数（设置页展示用）
-  static Future<int> size() async {
-    try {
-      final d = await dir();
-      var total = 0;
-      await for (final e in d.list()) {
-        if (e is File && !e.path.endsWith(_partSuffix)) {
-          try {
-            total += await e.length();
-          } catch (_) {}
-        }
-      }
-      return total;
-    } catch (_) {
-      return 0;
-    }
-  }
+  static Future<int> size() async => _ensureTotalLoaded();
 
   /// 清空图片缓存
   static Future<int> clear() async {
@@ -194,6 +326,22 @@ class ImageDiskCache {
         }
       }
     } catch (_) {}
+    _totalBytes = 0;
     return freed;
   }
+}
+
+/// 下载返回非 200 时抛出，带上状态码，便于上层区分「直链过期(403/404)」
+/// 与「服务端忙(5xx)」，前者要重新取直链、后者只要重试。
+class HttpStatusException implements Exception {
+  const HttpStatusException(this.statusCode);
+
+  final int statusCode;
+
+  /// 直链本身失效：需要重新申请一条新直链
+  bool get isLinkExpired =>
+      statusCode == 401 || statusCode == 403 || statusCode == 404;
+
+  @override
+  String toString() => 'HTTP $statusCode';
 }

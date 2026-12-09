@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -44,6 +45,8 @@ class FileApi {
     _urlCacheExpiryAt.clear();
     _urlCacheLoaded = false;
     // 重置落盘链，避免 pending 写把旧账号直链缓存写回
+    _urlCacheSaveTimer?.cancel();
+    _urlCacheSaveTimer = null;
     _urlCacheWriteChain = Future.value();
     SpUtils.remove(_urlCachePrefKey);
   }
@@ -60,6 +63,9 @@ class FileApi {
   static bool _urlCacheLoaded = false;
   /// 落盘串行链，避免并发写同一 key 互相覆盖
   static Future<void> _urlCacheWriteChain = Future.value();
+
+  /// 合并落盘的延时器（详见 [_saveUrlCache]）
+  static Timer? _urlCacheSaveTimer;
 
   /// 站点前缀：不同服务器不共享直链缓存
   static Future<String> _sitePrefix() async {
@@ -133,7 +139,19 @@ class FileApi {
 
   static void _saveUrlCache(String key, String url, int expiresAtMs) {
     _urlCache[key] = url;
-    _urlCacheExpiryAt[key] = expiresAtMs;    _urlCacheWriteChain = _urlCacheWriteChain.then((_) async {
+    _urlCacheExpiryAt[key] = expiresAtMs;
+    // 合并落盘：一屏缩略图会连续写几十条，若每条都把整个 map 序列化一次，
+    // 就是几十次「JSON 编码 + SharedPreferences 全量写」，主线程会明显发顿。
+    // 这里只记脏标记，1.2 秒内没有新写入才真正落盘一次。
+    _urlCacheSaveTimer?.cancel();
+    _urlCacheSaveTimer = Timer(
+        const Duration(milliseconds: 1200), _flushUrlCache);
+  }
+
+  static void _flushUrlCache() {
+    _urlCacheSaveTimer?.cancel();
+    _urlCacheSaveTimer = null;
+    _urlCacheWriteChain = _urlCacheWriteChain.then((_) async {
       try {
         final now = DateTime.now().millisecondsSinceEpoch;
         final map = <String, dynamic>{};
@@ -146,6 +164,14 @@ class FileApi {
         await SpUtils.setString(_urlCachePrefKey, jsonEncode(map));
       } catch (_) {}
     });
+  }
+
+  /// 丢弃某个文件的缩略图直链缓存（直链 403/404 失效后重新申请）
+  static Future<void> invalidateThumbUrl(String uri) async {
+    await _loadUrlCache();
+    final key = '${await _sitePrefix()}|thumb|$uri';
+    _urlCache.remove(key);
+    _urlCacheExpiryAt.remove(key);
   }
 
   /// 获取单个文件信息（含 metadata，如 music:title / music:artist 等）
@@ -283,6 +309,10 @@ class FileApi {
   /// 客户端也会互相抢带宽。这里限并发 6，总耗时反而更短。
   static final AsyncGate _thumbGate = AsyncGate(6);
 
+  /// 缩略图接口自身的超时：服务端现场转码偶发卡住，默认 60 秒会把闸门名额
+  /// 占死一分钟，后面的图全部排队失败。这里收紧到 15 秒，卡住就放弃重试。
+  static const Duration _thumbTimeout = Duration(seconds: 15);
+
   /// 获取图片缩略图 URL
   /// 自动处理混淆 URL 解码与相对路径补全；非图片或失败时返回 null。
   /// 缩略图直链带有效期（默认 1 小时）：持久化复用同一 URL，
@@ -296,7 +326,8 @@ class FileApi {
     var result = await _thumbGate.run(() => DioUtil().request(
         '/api/v4/file/thumb',
         method: DioMethod.get,
-        params: {'uri': uri}));
+        params: {'uri': uri},
+        options: Options(receiveTimeout: _thumbTimeout)));
     final data = result['data'];
     if (data == null) return null;
     var url = data['url']?.toString() ?? '';

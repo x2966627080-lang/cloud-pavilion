@@ -9,11 +9,22 @@ import 'dart:collection';
 /// 2. 几十条连接互相抢带宽和 TLS 握手，单张反而更慢。
 ///
 /// 排队限流后总耗时通常更短，失败率也明显下降。
+///
+/// **排队超时**：真实网络里总会有请求卡在半路（服务端接了连接却迟迟不回数据）。
+/// 若不设上限，几个卡死的任务就能把名额全部占住，后面的图永远轮不到，
+/// 表现就是「列表一直等、缩略图一个都不出来」。所以排队超过 [queueTimeout]
+/// 就直接放弃（抛 [TimeoutException]），由调用方稍后重试。
 class AsyncGate {
-  AsyncGate(this.maxConcurrent) : assert(maxConcurrent > 0);
+  AsyncGate(
+    this.maxConcurrent, {
+    this.queueTimeout = const Duration(seconds: 25),
+  }) : assert(maxConcurrent > 0);
 
   /// 允许同时进行的任务数
   final int maxConcurrent;
+
+  /// 排队等待名额的上限，超时即放弃（不进入任务）
+  final Duration queueTimeout;
 
   int _running = 0;
   final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
@@ -21,23 +32,44 @@ class AsyncGate {
   /// 当前排队中的任务数（调试用）
   int get waiting => _waiters.length;
 
-  Future<T> run<T>(Future<T> Function() task) async {
-    if (_running >= maxConcurrent) {
-      final waiter = Completer<void>();
-      _waiters.add(waiter);
-      await waiter.future;
-    } else {
+  /// 当前正在执行的任务数（调试用）
+  int get running => _running;
+
+  /// 排队取名额：拿到名额才继续，否则抛 [TimeoutException]
+  Future<void> _acquire() async {
+    if (_running < maxConcurrent) {
       _running++;
+      return;
     }
+    final waiter = Completer<void>();
+    _waiters.add(waiter);
+    try {
+      await waiter.future.timeout(queueTimeout);
+    } on TimeoutException {
+      // 超时与「刚好被放行」可能撞在同一拍：名额已经交到手上就不能丢，
+      // 否则这个名额会永久泄漏（队列里没人再持有它）。
+      if (!waiter.isCompleted) {
+        _waiters.remove(waiter);
+        rethrow;
+      }
+    }
+  }
+
+  /// 释放名额：优先交给排队的下一个，没人等就减少计数
+  void _release() {
+    if (_waiters.isNotEmpty) {
+      _waiters.removeFirst().complete();
+    } else {
+      _running--;
+    }
+  }
+
+  Future<T> run<T>(Future<T> Function() task) async {
+    await _acquire();
     try {
       return await task();
     } finally {
-      // 释放名额：优先交给排队的下一个，没人等就减少计数
-      if (_waiters.isNotEmpty) {
-        _waiters.removeFirst().complete();
-      } else {
-        _running--;
-      }
+      _release();
     }
   }
 }

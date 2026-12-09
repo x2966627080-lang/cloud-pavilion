@@ -1339,29 +1339,40 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
 
   /// 原图走磁盘缓存：命中直接读文件（重看一张图不再走网络），
   /// 未命中才下载；下载完成后写入缓存，下次秒开。
+  ///
+  /// 下载失败先自己重试一次（服务端偶发 5xx / 连接被掐断），
+  /// 直链失效（403/404）则直接交给父级换一条新直链。
   Future<void> _load() async {
     _loadThumb();
     final url = widget.url;
-    try {
-      final cached = await ImageDiskCache.get(url, key: widget.cacheKey);
-      if (!mounted || url != widget.url) return;
-      if (cached != null) {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final cached = await ImageDiskCache.get(url, key: widget.cacheKey);
+        if (!mounted || url != widget.url) return;
+        if (cached != null) {
+          setState(() {
+            _fullFile = cached;
+            _loadError = null;
+          });
+          return;
+        }
+        final file = await ImageDiskCache.fetch(url, key: widget.cacheKey);
+        if (!mounted || url != widget.url) return;
         setState(() {
-          _fullFile = cached;
+          _fullFile = file;
           _loadError = null;
         });
         return;
+      } catch (e) {
+        if (!mounted || url != widget.url) return;
+        final expired = e is HttpStatusException && e.isLinkExpired;
+        if (expired || attempt == 1) {
+          setState(() => _loadError = e);
+          widget.onLoadFailed?.call();
+          return;
+        }
+        await Future.delayed(const Duration(milliseconds: 500));
       }
-      final file = await ImageDiskCache.fetch(url, key: widget.cacheKey);
-      if (!mounted || url != widget.url) return;
-      setState(() {
-        _fullFile = file;
-        _loadError = null;
-      });
-    } catch (e) {
-      if (!mounted || url != widget.url) return;
-      setState(() => _loadError = e);
-      widget.onLoadFailed?.call();
     }
   }
 

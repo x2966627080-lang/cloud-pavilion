@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -5,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' hide Text;
 import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/L10n.dart';
+import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
 
 import '../api/FileApi.dart';
@@ -268,6 +270,10 @@ class _UriThumbState extends State<UriThumb> {
   static final Map<String, String> _cache = {};
   static final Map<String, Future<String?>> _inflight = {};
   String? _url;
+  int _gen = 0;
+  int _relink = 0;
+  int _autoRetry = 0;
+  Timer? _retryTimer;
 
   @override
   void initState() {
@@ -276,11 +282,18 @@ class _UriThumbState extends State<UriThumb> {
   }
 
   @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant UriThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
     // URI 变化，或文件刚从未就绪变为就绪（如上传完成）时才（重新）加载
     if (oldWidget.uri != widget.uri ||
         (!oldWidget.available && widget.available)) {
+      _relink = 0;
       _maybeLoad();
     }
   }
@@ -300,28 +313,67 @@ class _UriThumbState extends State<UriThumb> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool force = false}) async {
     final uri = widget.uri;
-    final cached = _cache[uri];
-    if (cached != null) {
-      if (mounted && cached.isNotEmpty) setState(() => _url = cached);
-      return;
+    final gen = ++_gen;
+    if (!force) {
+      final cached = _cache[uri];
+      if (cached != null) {
+        if (mounted && cached.isNotEmpty) setState(() => _url = cached);
+        return;
+      }
     }
-    final future = _inflight.putIfAbsent(
-      uri,
-      () => FileApi.getThumbnailUrl(uri).then((u) {
-        _inflight.remove(uri);
-        if (u != null && u.isNotEmpty) _cache[uri] = u;
-        return u;
-      }).catchError((_) {
-        _inflight.remove(uri);
-        return null;
-      }),
-    );
-    final url = await future;
-    if (mounted && url != null && url.isNotEmpty) {
-      setState(() => _url = url);
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final url = await _fetchThumbUrl(uri);
+        if (!mounted || gen != _gen) return;
+        if (url != null && url.isNotEmpty) setState(() => _url = url);
+        return;
+      } catch (e) {
+        // 业务码失败（该文件本来就没有缩略图）属于确定性失败，重试没意义，
+        // 反而会给服务端堆一串无用请求、拖慢其它图。
+        if (e is BusinessException && e.code < 500) return;
+        if (attempt == 2 || !mounted || gen != _gen) {
+          if (attempt == 2) _scheduleRetry();
+          return;
+        }
+        await Future.delayed(
+            Duration(milliseconds: 350 * (attempt + 1)) +
+                Duration(milliseconds: (uri.hashCode % 250).abs()));
+      }
     }
+  }
+
+  Future<String?> _fetchThumbUrl(String uri) {
+    final running = _inflight[uri];
+    if (running != null) return running;
+    late final Future<String?> f;
+    f = FileApi.getThumbnailUrl(uri).then<String?>((u) {
+      if (u != null && u.isNotEmpty) _cache[uri] = u;
+      return u;
+    }).whenComplete(() => _inflight.remove(uri));
+    _inflight[uri] = f;
+    return f;
+  }
+
+  /// 取直链 / 下载最终失败：过几秒自己再补一次（最多两轮）
+  void _scheduleRetry() {
+    if (_autoRetry >= 2 || !mounted) return;
+    _autoRetry++;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && (_url == null || _url!.isEmpty)) _load(force: true);
+    });
+  }
+
+  void _onLinkExpired() {
+    if (_relink >= 2 || !mounted) return;
+    _relink++;
+    final uri = widget.uri;
+    _cache.remove(uri);
+    FileApi.invalidateThumbUrl(uri);
+    setState(() => _url = null);
+    _load(force: true);
   }
 
   @override
@@ -345,6 +397,8 @@ class _UriThumbState extends State<UriThumb> {
         fit: BoxFit.cover,
         placeholder: fallback,
         errorBuilder: (_, __) => fallback,
+        onLinkExpired: _onLinkExpired,
+        onError: (_) => _scheduleRetry(),
       ),
     );
   }
@@ -404,6 +458,16 @@ class CachedImage extends StatefulWidget {
   /// 传文件 URI 这类不变的值，缓存就能一直命中。
   final String? cacheKey;
 
+  /// 直链本身失效（403/404/401）时回调：上层应重新申请一条直链再传进来。
+  ///
+  /// 单靠重试救不回「直链过期」的图，必须换 URL，否则这张图在本次
+  /// 会话里会一直是类型图标。
+  final VoidCallback? onLinkExpired;
+
+  /// 最终加载失败（重试也没成）时回调：上层可安排过一会儿再试，
+  /// 避免一张图因为一时的网络抖动就永久停在类型图标上。
+  final void Function(Object error)? onError;
+
   const CachedImage({
     super.key,
     required this.url,
@@ -413,6 +477,8 @@ class CachedImage extends StatefulWidget {
     this.placeholder = const SizedBox.shrink(),
     this.errorBuilder,
     this.cacheKey,
+    this.onLinkExpired,
+    this.onError,
   });
 
   @override
@@ -423,6 +489,12 @@ class _CachedImageState extends State<CachedImage> {
   File? _file;
   Object? _error;
 
+  /// 加载代次：URL 变了 / 组件重建时，旧任务的回调一律丢弃
+  int _gen = 0;
+
+  /// 解码失败的图最多剔除重下一次，防止无限循环
+  bool _purged = false;
+
   @override
   void initState() {
     super.initState();
@@ -432,35 +504,69 @@ class _CachedImageState extends State<CachedImage> {
   @override
   void didUpdateWidget(covariant CachedImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) _load();
+    if (oldWidget.url != widget.url) {
+      _purged = false;
+      _load();
+    }
   }
 
   Future<void> _load() async {
     final url = widget.url;
-    try {
-      // 自管磁盘缓存：命中直接读文件，未命中才下载（按总字节数 LRU，5GB → 4GB）
-      final file = await ImageDiskCache.get(url, key: widget.cacheKey) ??
-          await _fetchWithRetry(url);
-      if (!mounted || url != widget.url) return;
-      setState(() {
-        _file = file;
-        _error = null;
-      });
-    } catch (e) {
-      if (!mounted || url != widget.url) return;
-      // 失败时保留旧图（若有），否则显示占位
-      setState(() => _error = e);
+    final key = widget.cacheKey;
+    final gen = ++_gen;
+    // 最多 3 次尝试：服务端缩略图是现场转码，偶发 503 / 连接被掐断很常见，
+    // 隔一会儿再来基本都能拿到；一次性放弃就会出现「有些图永远不出缩略图」。
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (!mounted || gen != _gen || url != widget.url) return;
+      try {
+        // 自管磁盘缓存：命中直接读文件，未命中才下载（按总字节数 LRU，5GB → 4GB）
+        final file = await ImageDiskCache.get(url, key: key) ??
+            await ImageDiskCache.fetch(url, key: key);
+        if (!mounted || gen != _gen || url != widget.url) return;
+        if (!file.existsSync()) {
+          // 缓存被清理线程删掉了：删索引后立刻重下一次
+          await ImageDiskCache.remove(url, key: key);
+          continue;
+        }
+        setState(() {
+          _file = file;
+          _error = null;
+        });
+        return;
+      } catch (e) {
+        // 直链失效：重试同一个 URL 没用，清掉缓存并请上层换直链
+        final expired = e is HttpStatusException && e.isLinkExpired;
+        if (expired) {
+          await ImageDiskCache.remove(url, key: key);
+          if (!mounted || gen != _gen) return;
+          if (widget.onLinkExpired != null) {
+            widget.onLinkExpired!.call();
+            return; // 等上层传新 URL 进来
+          }
+        }
+        if (attempt == 2) {
+          if (!mounted || gen != _gen) return;
+          // 失败时保留旧图（若有），否则显示占位
+          setState(() => _error = e);
+          widget.onError?.call(e);
+          return;
+        }
+        await Future.delayed(
+            Duration(milliseconds: 400 * (attempt + 1)) +
+                Duration(milliseconds: (url.hashCode % 250).abs()));
+      }
     }
   }
 
-  /// 下载失败重试一次：服务端偶发 503 / 连接被掐断时，隔一下再试基本能成
-  Future<File> _fetchWithRetry(String url) async {
-    try {
-      return await ImageDiskCache.fetch(url, key: widget.cacheKey);
-    } catch (_) {
-      await Future.delayed(const Duration(milliseconds: 400));
-      return ImageDiskCache.fetch(url, key: widget.cacheKey);
-    }
+  /// 解码失败（缓存里是个坏文件）：删掉它并重下一次
+  void _onDecodeError() {
+    if (_purged) return;
+    _purged = true;
+    final url = widget.url;
+    final key = widget.cacheKey;
+    ImageDiskCache.remove(url, key: key).whenComplete(() {
+      if (mounted && url == widget.url) _load();
+    });
   }
 
   @override
@@ -477,8 +583,11 @@ class _CachedImageState extends State<CachedImage> {
         cacheWidth: widget.width != null
             ? (widget.width! * MediaQuery.devicePixelRatioOf(context)).round()
             : null,
-        errorBuilder: (_, __, ___) => widget.errorBuilder?.call(context, '')
-            ?? widget.placeholder,
+        errorBuilder: (_, __, ___) {
+          // build 期间不能直接 setState，推到下一帧处理
+          WidgetsBinding.instance.addPostFrameCallback((_) => _onDecodeError());
+          return widget.errorBuilder?.call(context, '') ?? widget.placeholder;
+        },
       );
     }
     if (_error != null) {
@@ -508,10 +617,18 @@ class GridThumb extends StatefulWidget {
 }
 
 class _GridThumbState extends State<GridThumb> {
-  // 会话级缓存：避免同一文件反复请求缩略图
+  // 会话级缓存：避免同一文件反复请求缩略图（值为直链；失效时会被剔除）
   static final Map<String, String> _cache = {};
   static final Map<String, Future<String?>> _inflight = {};
   String? _url;
+  int _gen = 0;
+
+  /// 直链失效后重新申请的次数上限，防止死循环
+  int _relink = 0;
+
+  /// 加载失败后自动补试的次数与定时器（列表停在这里也能自愈）
+  int _autoRetry = 0;
+  Timer? _retryTimer;
 
   @override
   void initState() {
@@ -520,10 +637,19 @@ class _GridThumbState extends State<GridThumb> {
   }
 
   @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant GridThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
     // 列表滚动复用 State 时，换文件则重新加载，避免残留上一个文件的图片
-    if (oldWidget.file.path != widget.file.path) _maybeLoad();
+    if (oldWidget.file.path != widget.file.path) {
+      _relink = 0;
+      _maybeLoad();
+    }
   }
 
   void _maybeLoad() {
@@ -536,42 +662,73 @@ class _GridThumbState extends State<GridThumb> {
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool force = false}) async {
     final uri = widget.file.path;
-    final cached = _cache[uri];
-    if (cached != null) {
-      if (mounted && cached.isNotEmpty) setState(() => _url = cached);
-      return;
+    final gen = ++_gen;
+    if (!force) {
+      final cached = _cache[uri];
+      if (cached != null) {
+        if (mounted && cached.isNotEmpty) setState(() => _url = cached);
+        return;
+      }
     }
-    final future = _inflight.putIfAbsent(
-      uri,
-      () => _fetchThumbUrl(uri).then((u) {
-        _inflight.remove(uri);
-        if (u != null && u.isNotEmpty) _cache[uri] = u;
-        return u;
-      }).catchError((_) {
-        // 取缩略图失败（无缩略图 / 网络错误），移除占位避免永久复用失败的 Future
-        _inflight.remove(uri);
-        return null;
-      }),
-    );
-    final url = await future;
-    if (mounted && url != null && url.isNotEmpty) {
-      setState(() => _url = url);
+    // 取直链最多试 3 次：接口并发一高就 503，退让一下基本都能补回来
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final url = await _fetchThumbUrl(uri);
+        if (!mounted || gen != _gen) return;
+        if (url != null && url.isNotEmpty) setState(() => _url = url);
+        return;
+      } catch (e) {
+        // 业务码失败（该文件本来就没有缩略图）属于确定性失败，重试没意义，
+        // 反而会给服务端堆一串无用请求、拖慢其它图。
+        if (e is BusinessException && e.code < 500) return;
+        if (attempt == 2 || !mounted || gen != _gen) {
+          if (attempt == 2) _scheduleRetry();
+          return;
+        }
+        await Future.delayed(
+            Duration(milliseconds: 350 * (attempt + 1)) +
+                Duration(milliseconds: (uri.hashCode % 250).abs()));
+      }
     }
   }
 
-  /// 取缩略图直链，失败重试一次。
+  /// 取缩略图直链（同一 URI 并发只请求一次）
+  Future<String?> _fetchThumbUrl(String uri) {
+    final running = _inflight[uri];
+    if (running != null) return running;
+    late final Future<String?> f;
+    f = FileApi.getThumbnailUrl(uri).then<String?>((u) {
+      if (u != null && u.isNotEmpty) _cache[uri] = u;
+      return u;
+    }).whenComplete(() => _inflight.remove(uri));
+    _inflight[uri] = f;
+    return f;
+  }
+
+  /// 直链失效（403/404）：剔除缓存，重新申请一条再加载
+  void _onLinkExpired() {
+    if (_relink >= 2 || !mounted) return;
+    _relink++;
+    final uri = widget.file.path;
+    _cache.remove(uri);
+    FileApi.invalidateThumbUrl(uri);
+    setState(() => _url = null);
+    _load(force: true);
+  }
+
+  /// 缩略图最终没拿到：过几秒自己再试一次（最多两轮）。
   ///
-  /// 服务端现场转码缩略图时并发一高就会返回 503，一次性放弃的话
-  /// 这张图在本次会话里就永远是类型图标了；退一步重试，绝大多数能补回来。
-  Future<String?> _fetchThumbUrl(String uri) async {
-    try {
-      return await FileApi.getThumbnailUrl(uri);
-    } catch (_) {
-      await Future.delayed(const Duration(milliseconds: 400));
-      return FileApi.getThumbnailUrl(uri);
-    }
+  /// 服务端缩略图是现场转码，刚进目录那几秒最容易排队失败；
+  /// 若就此定格成类型图标，用户看到的就是「有些图永远不加载」。
+  void _scheduleRetry() {
+    if (_autoRetry >= 2 || !mounted) return;
+    _autoRetry++;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && (_url == null || _url!.isEmpty)) _load(force: true);
+    });
   }
 
   @override
@@ -593,6 +750,8 @@ class _GridThumbState extends State<GridThumb> {
         fit: BoxFit.cover,
         placeholder: fallback,
         errorBuilder: (_, __) => fallback,
+        onLinkExpired: _onLinkExpired,
+        onError: (_) => _scheduleRetry(),
       ),
     );
   }
