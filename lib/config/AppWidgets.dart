@@ -10,7 +10,8 @@ import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
 import 'package:cloudpavilion/util/ThumbDiag.dart';
-import 'package:cloudpavilion/util/ThumbStore.dart';
+import 'package:cloudpavilion/thumb/FolderPreviewService.dart';
+import 'package:cloudpavilion/thumb/ThumbService.dart';
 
 import '../api/FileApi.dart';
 import '../enums/FileType.dart';
@@ -690,15 +691,9 @@ class _CachedImageState extends State<CachedImage> {
 /// 缩略图格子：图片显示缩略图，文件夹显示「里面有什么」马赛克，
 /// 其余类型显示类型图标；加载中在格子底部画一条进度线。
 ///
-/// 结构上只有一条规矩：**格子不持有加载状态**。
-///
-/// 取直链、下载、缓存、重试、代际竞争这些事全部交给 [ThumbStore]，
-/// 状态存在全局表里；格子只是订阅者（[ValueListenableBuilder]）。
-/// 于是：
-/// - 格子任何时刻被创建（首次进目录、翻页动画重建、列表复用、切视图）
-///   都能**同步**读到已有结果或「正在加载中」的真实进度；
-/// - 在飞的请求回来时不再需要「找谁接手」，不会出现既不成功也不报错、
-///   于是永远停在图标上的状态。
+/// 这个组件只做**展示**：读 [ThumbService] / [FolderPreviewService] 里的状态，
+/// 拿不到就画图标。加载、排队、重试、缓存全部在服务层，Widget 的生命周期
+/// 怎么重建都不会影响结果 —— 这是之前「切一下视图才出图」的根治办法。
 class GridThumb extends StatefulWidget {
   final FileItemModel file;
   final double size;
@@ -718,10 +713,10 @@ class GridThumb extends StatefulWidget {
 }
 
 class _GridThumbState extends State<GridThumb> {
-  String get _uri => widget.file.path;
-
-  /// 已经补推过几次（防止某个状态反复重建时无限重推）
+  /// 已经补推过几次（防止反复重建时无限重推）
   int _kicks = 0;
+
+  String get _uri => widget.file.path;
 
   @override
   void initState() {
@@ -732,7 +727,6 @@ class _GridThumbState extends State<GridThumb> {
   @override
   void didUpdateWidget(covariant GridThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 列表复用 State 换成了另一个文件：重新推一次（幂等）
     if (oldWidget.file.path != widget.file.path ||
         oldWidget.file.isDir != widget.file.isDir) {
       _kicks = 0;
@@ -740,19 +734,33 @@ class _GridThumbState extends State<GridThumb> {
     }
   }
 
-  /// 首帧之后再发起：build 期间不允许改状态。
-  ///
-  /// 这一步就是「第一次进目录不出图」的正面修复 —— 以前只靠 initState
-  /// 里那条异步链，一旦它的结果没人接就永久停在图标；现在每次都只是
-  /// 「确保有人在加载」，[ThumbStore.ensure] 自身幂等，重复调用无副作用。
+  /// 首帧之后「确保有人在加载」。服务层幂等，重复调用无副作用。
   void _kick() {
-    if (!wantsThumb(widget.file)) return;
+    if (widget.file.isDir) {
+      final uri = _uri;
+      _after(() => FolderPreviewService.instance.ensure(uri));
+      return;
+    }
+    if (!mayHaveThumb(widget.file)) return;
     final uri = _uri;
-    final isDir = widget.file.isDir;
+    _after(() => ThumbService.instance.ensure(uri));
+  }
+
+  void _after(VoidCallback fn) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      ThumbStore.ensure(uri, isDir: isDir);
+      fn();
     });
+  }
+
+  /// 「静止即补推」：既没图、也不在加载中（可能是内存淘汰丢了字节、
+  /// 预览被换目录作废、或第一轮没起来），补推一次，最多 3 次。
+  /// 已确定失败的不补推（那是服务端真没有）。
+  void _kickIfParked(ThumbState st) {
+    if (st.done || st.loading || st.failed) return;
+    if (_kicks >= 3) return;
+    _kicks++;
+    _kick();
   }
 
   Widget _img(Uint8List b, {double? w, double? h}) {
@@ -825,27 +833,11 @@ class _GridThumbState extends State<GridThumb> {
       borderRadius: widget.borderRadius,
     );
 
-    // 纯文本 / 压缩包之类：服务端出不来封面，直接画图标，连请求都不发
-    if (!wantsThumb(widget.file)) return fallback;
-
-    final isDir = widget.file.isDir;
-    return ValueListenableBuilder<ThumbState>(
-      valueListenable: ThumbStore.watch(_uri, isDir: isDir),
-      builder: (context, st, _) {
-        // 兜底：既没图、也不在加载中 —— 说明它掉出了「有人在负责」的状态
-        // （内存淘汰把字节丢了、目录预览被换目录作废、或第一轮没起来）。
-        // 这种情况下补推一次，绝不允许「什么都不发生」地停在图标上。
-        if (!st.done &&
-            !st.loading &&
-            _kicks < 3 &&
-            !ThumbDiag.reasons.containsKey(_uri)) {
-          _kicks++;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            ThumbStore.ensure(_uri, isDir: isDir);
-          });
-        }
-        if (isDir) {
+    // ---- 文件夹：里面有什么 ----
+    if (widget.file.isDir) {
+      return ValueListenableBuilder<ThumbState>(
+        valueListenable: FolderPreviewService.instance.watch(_uri),
+        builder: (context, st, _) {
           // 太小的格子（列表行 44px）四宫格只会糊成一团，还是画图标
           final kids = widget.size >= 56 ? st.kids : const <Uint8List>[];
           if (kids.isNotEmpty) {
@@ -870,9 +862,19 @@ class _GridThumbState extends State<GridThumb> {
               ),
             );
           }
+          _kickIfParked(st);
           return _withProgress(fallback, radius, st);
-        }
+        },
+      );
+    }
 
+    // 纯文本 / 压缩包之类：服务端出不来封面，直接画图标，不发请求
+    if (!mayHaveThumb(widget.file)) return fallback;
+
+    // ---- 普通文件 ----
+    return ValueListenableBuilder<ThumbState>(
+      valueListenable: ThumbService.instance.watch(_uri),
+      builder: (context, st, _) {
         final b = st.bytes;
         if (b != null && b.isNotEmpty) {
           return ClipRRect(
@@ -884,6 +886,7 @@ class _GridThumbState extends State<GridThumb> {
             ),
           );
         }
+        _kickIfParked(st);
         return _withProgress(fallback, radius, st);
       },
     );
@@ -916,9 +919,8 @@ class _GridThumbState extends State<GridThumb> {
 
 /// 缩略图加载进度线。
 ///
-/// 服务端给了 `Content-Length` 就是**真实下载比例**；没给（chunked）则走
-/// 不确定态（一条来回扫的短条），而不是拿缓动的假进度糊到 90% —— 假进度
-/// 看着像快好了、实际还差很远，比不显示更误导。
+/// 服务端给了 `Content-Length` 就是**真实下载比例**；没给（chunked）就走
+/// 不确定态（一条来回扫的短条），而不是拿缓动的假进度糊到 90%。
 class _ThumbProgressLine extends StatelessWidget {
   /// 0~1 真实进度；小于 0 表示总量未知
   final double progress;
@@ -2226,8 +2228,9 @@ class ThumbRetryPill extends StatelessWidget {
           FilledButton(
             onPressed: () {
               Navigator.of(c).pop();
-              // 让仓库里没成功的条目重新开跑，同时通知旧的 UriThumb
-              ThumbStore.retryAll();
+              // 让服务层没成功的条目重新开跑，同时通知旧的 UriThumb
+              ThumbService.instance.retryAll();
+              FolderPreviewService.instance.retryAll();
               ThumbDiag.retryAll();
             },
             child: const Text('全部重试'),

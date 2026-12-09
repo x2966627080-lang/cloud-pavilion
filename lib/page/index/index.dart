@@ -29,7 +29,8 @@ import '../../util/DownloadManager.dart';
 import '../../util/ErrorText.dart';
 import '../../util/SpUtils.dart';
 import '../../util/ThumbDiag.dart';
-import '../../util/ThumbStore.dart';
+import '../../thumb/FolderPreviewService.dart';
+import '../../thumb/ThumbService.dart';
 import '../../util/UploadManager.dart';
 import '../../util/WorkflowTaskManager.dart';
 
@@ -661,7 +662,7 @@ class _IndexState extends State<Index>
       if (!mounted) return;
       // 新目录已就绪：上一个目录还没开始做的文件夹预览任务全部作废，
       // 别让它们跟当前目录的缩略图抢通道
-      ThumbStore.bumpPreviewEpoch();
+      FolderPreviewService.instance.bumpEpoch();
       final page = FileListPage.fromData(data);
       setState(() {
         currentList = page.items;
@@ -684,12 +685,12 @@ class _IndexState extends State<Index>
   /// 等格子建出来时多半已是内存命中，直接开下图片。并发由 FileApi 的闸门
   /// 控制，同一 URI 在途只发一次，不会重复打服务端。
   void _warmThumbs() {
-    // 预热的是**格子要读的那份状态**（ThumbStore），不是另外去拉一遍直链。
+    // 预热的是**格子要读的那份状态**（ThumbService），不是另外去拉一遍直链。
     // 同一个 URI 在 store 里只有一条链，所以预热和格子谁先到都只发一次请求。
     _warmTimer?.cancel();
     _warmTimer = Timer(const Duration(milliseconds: 400), () {
       if (!mounted) return;
-      ThumbStore.sweep(currentList, limit: 24);
+      ThumbService.instance.sweep(currentList, limit: 24);
     });
   }
 
@@ -704,9 +705,9 @@ class _IndexState extends State<Index>
     _sweepTimer?.cancel();
     _sweepTimer = Timer(const Duration(milliseconds: 520), () {
       if (!mounted) return;
-      ThumbStore.sweep(currentList);
+      ThumbService.instance.sweep(currentList);
       _sweepTimer = Timer(const Duration(seconds: 2), () {
-        if (mounted) ThumbStore.sweep(currentList);
+        if (mounted) ThumbService.instance.sweep(currentList);
       });
     });
   }
@@ -762,7 +763,7 @@ class _IndexState extends State<Index>
     // 从某个文件夹退出来：它的「里面有什么」可能已经变了（上传/删除/新建），
     // 父目录里那个格子要重取一次预览
     if (_folderStack.isNotEmpty) {
-      ThumbStore.invalidateFolder(_folderStack.last.path);
+      FolderPreviewService.instance.invalidate(_folderStack.last.path);
     }
     _changeDir(menu, dir: -1, apply: () => _folderStack.removeLast());
   }
