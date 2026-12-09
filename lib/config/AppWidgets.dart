@@ -9,9 +9,8 @@ import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
-import 'package:cloudpavilion/util/FolderPreview.dart';
 import 'package:cloudpavilion/util/ThumbDiag.dart';
-import 'package:cloudpavilion/util/ThumbLoader.dart';
+import 'package:cloudpavilion/util/ThumbStore.dart';
 
 import '../api/FileApi.dart';
 import '../enums/FileType.dart';
@@ -688,38 +687,18 @@ class _CachedImageState extends State<CachedImage> {
   }
 }
 
-/// 纯文本类不值得取缩略图。
+/// 缩略图格子：图片显示缩略图，文件夹显示「里面有什么」马赛克，
+/// 其余类型显示类型图标；加载中在格子底部画一条进度线。
 ///
-/// 服务端现在把 txt/md 从 LibreOffice 链路里摘掉了（它们本来也没有「封面」
-/// 可渲染），但接口仍会被调用一次：一次失败 + 一个并发名额 + 一段排队时间。
-/// 图书记录那种目录动辄几百个 txt，这些请求会把真正有图的文件挤到队尾，
-/// 表现就是「进目录半天不出图，过一会儿才一张张冒出来」。
-const Set<String> _noThumbExts = {
-  'txt', 'md', 'log', 'nfo', 'csv', 'json', 'xml', 'html', 'htm',
-  'js', 'ts', 'css', 'srt', 'ass', 'ini', 'yml', 'yaml', 'conf',
-};
-
-/// 该文件是否可能出缩略图（图片 / 视频 / 音频 / 可渲染的文档）
-bool fileHasThumb(FileItemModel f) {
-  final name = f.name;
-  if (FileType.isImage(f.type, name) ||
-      FileType.isVideo(f.type, name) ||
-      FileType.isAudio(f.type, name)) {
-    return true;
-  }
-  if (!FileType.isDoc(f.type, name)) return false;
-  final dot = name.lastIndexOf('.');
-  if (dot < 0) return false;
-  return !_noThumbExts.contains(name.substring(dot + 1).toLowerCase());
-}
-
-/// 缩略图格子：图片显示缩略图，文件夹显示「里面的内容」马赛克，
-/// 其余类型显示类型图标；加载中在底部画一条不断变长的蓝线。
+/// 结构上只有一条规矩：**格子不持有加载状态**。
 ///
-/// 这一版把逻辑整体重写了，原则只有一条：**UI 不参与异步流程的编排**。
-/// 取直链、下载、缓存、重试、去重全部收在 [ThumbLoader] 里，格子只做两件事：
-/// 「问要字节」和「拿到字节就画」。拿不到就是 null，画类型图标 —— 不会出现
-/// 「请求发出去了但结果没人接，于是永远停在图标上」这种既不成也不败的状态。
+/// 取直链、下载、缓存、重试、代际竞争这些事全部交给 [ThumbStore]，
+/// 状态存在全局表里；格子只是订阅者（[ValueListenableBuilder]）。
+/// 于是：
+/// - 格子任何时刻被创建（首次进目录、翻页动画重建、列表复用、切视图）
+///   都能**同步**读到已有结果或「正在加载中」的真实进度；
+/// - 在飞的请求回来时不再需要「找谁接手」，不会出现既不成功也不报错、
+///   于是永远停在图标上的状态。
 class GridThumb extends StatefulWidget {
   final FileItemModel file;
   final double size;
@@ -727,15 +706,11 @@ class GridThumb extends StatefulWidget {
   /// 圆角（画廊模式传 0 实现直角铺满）
   final double borderRadius;
 
-  /// 是否显示底部加载进度线
-  final bool progressLine;
-
   const GridThumb({
     super.key,
     required this.file,
-    required this.size,
-    this.borderRadius = 12,
-    this.progressLine = true,
+    this.size = 44,
+    this.borderRadius = 10,
   });
 
   @override
@@ -743,196 +718,38 @@ class GridThumb extends StatefulWidget {
 }
 
 class _GridThumbState extends State<GridThumb> {
-  Uint8List? _bytes;
-
-  /// 文件夹马赛克：最多 4 张
-  List<Uint8List> _kids = const [];
-
-  bool _loading = false;
-  double _progress = 0;
-
-  int _gen = 0;
-  int _tries = 0;
-
-  /// 是否已经走过一次 build（首帧前不能 setState）
-  bool _ready = false;
-  Timer? _spin;
-  Timer? _retry;
-
   String get _uri => widget.file.path;
 
   @override
   void initState() {
     super.initState();
-    ThumbDiag.retryEpoch.addListener(_onRetryAll);
-    _start();
-  }
-
-  @override
-  void dispose() {
-    ThumbDiag.retryEpoch.removeListener(_onRetryAll);
-    _spin?.cancel();
-    _retry?.cancel();
-    super.dispose();
-  }
-
-  /// 页面底部「N 张缩略图未加载 · 重试」：整体从零来一遍
-  void _onRetryAll() {
-    if (!mounted) return;
-    _tries = 0;
-    _bytes = null;
-    _kids = const [];
-    _begin();
-    if (widget.file.isDir) {
-      FolderPreview.invalidate(_uri);
-      _startFolder();
-    } else {
-      ThumbLoader.invalidate(_uri).whenComplete(() {
-        if (mounted) _loadThumb(force: true);
-      });
-    }
+    _kick();
   }
 
   @override
   void didUpdateWidget(covariant GridThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 列表滚动复用 State 换了文件：上一张的结果作废，从头来
-    if (oldWidget.file.path != widget.file.path) {
-      _gen++;
-      _spin?.cancel();
-      _retry?.cancel();
-      _tries = 0;
-      _bytes = null;
-      _kids = const [];
-      _loading = false;
-      _progress = 0;
-      _start();
+    // 列表复用 State 换成了另一个文件：重新推一次（幂等）
+    if (oldWidget.file.path != widget.file.path ||
+        oldWidget.file.isDir != widget.file.isDir) {
+      _kick();
     }
   }
 
-  void _start() {
-    if (widget.file.isDir) {
-      _startFolder();
-      return;
-    }
-    if (!fileHasThumb(widget.file)) return; // 纯文本 / 压缩包：直接图标
-    final hit = ThumbLoader.peek(_uri);
-    if (hit != null) {
-      _bytes = hit;
-      return;
-    }
-    _begin();
-    _loadThumb();
-  }
-
-  void _begin() {
-    if (_ready) {
-      setState(() {
-        _loading = true;
-        _progress = 0;
-      });
-    } else {
-      // initState 里还没首帧，直接赋字段即可
-      _loading = true;
-      _progress = 0;
-    }
-    _fakeProgress();
-  }
-
-  /// 总长度未知时的缓动进度：只爬到 90%，剩下留给真正完成那一刻
-  void _fakeProgress() {
-    _spin?.cancel();
-    _spin = Timer.periodic(const Duration(milliseconds: 220), (t) {
-      if (!mounted || !_loading) {
-        t.cancel();
-        return;
-      }
-      if (_progress >= 0.9) return;
-      setState(() => _progress += (0.9 - _progress) * 0.16 + 0.01);
-    });
-  }
-
-  Future<void> _loadThumb({bool force = false}) async {
-    final gen = ++_gen;
+  /// 首帧之后再发起：build 期间不允许改状态。
+  ///
+  /// 这一步就是「第一次进目录不出图」的正面修复 —— 以前只靠 initState
+  /// 里那条异步链，一旦它的结果没人接就永久停在图标；现在每次都只是
+  /// 「确保有人在加载」，[ThumbStore.ensure] 自身幂等，重复调用无副作用。
+  void _kick() {
+    if (!wantsThumb(widget.file)) return;
     final uri = _uri;
-    final b = await ThumbLoader.load(
-      uri,
-      force: force,
-      onProgress: (p) {
-        if (!mounted || gen != _gen || !_loading) return;
-        if (p - _progress > 0.02) setState(() => _progress = p);
-      },
-    );
-    if (!mounted || gen != _gen) return;
-    if (b != null && b.isNotEmpty) {
-      _spin?.cancel();
-      _tries = 0;
-      _retry?.cancel();
-      ThumbDiag.ok(uri);
-      setState(() {
-        _bytes = b;
-        _loading = false;
-        _progress = 1;
-      });
-      return;
-    }
-    // 失败：停掉进度线，登记，过一会儿自己再补一次
-    _spin?.cancel();
-    setState(() => _loading = false);
-    ThumbDiag.fail(uri, '缩略图获取失败');
-    _scheduleRetry();
-  }
-
-  void _scheduleRetry() {
-    if (_tries >= 2) return;
-    _tries++;
-    _retry?.cancel();
-    _retry = Timer(Duration(seconds: _tries == 1 ? 4 : 12), () {
-      if (!mounted || _bytes != null) return;
-      _begin();
-      _loadThumb(force: true);
+    final isDir = widget.file.isDir;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ThumbStore.ensure(uri, isDir: isDir);
     });
   }
-
-  // ---- 文件夹：显示里面有什么 ----
-
-  void _startFolder() {
-    final cached = FolderPreview.peek(_uri);
-    if (cached != null && cached.isNotEmpty) {
-      _loadKids(cached);
-      return;
-    }
-    if (cached != null) return; // 已确认是空文件夹：直接画图标
-    _begin();
-    _loadFolder();
-  }
-
-  Future<void> _loadFolder() async {
-    final gen = ++_gen;
-    final uris = await FolderPreview.of(_uri);
-    if (!mounted || gen != _gen) return;
-    if (uris.isEmpty) {
-      _spin?.cancel();
-      setState(() => _loading = false);
-      return;
-    }
-    _loadKids(uris, gen);
-  }
-
-  Future<void> _loadKids(List<String> uris, [int? genIn]) async {
-    final gen = genIn ?? ++_gen;
-    final got = await Future.wait(uris.take(4).map(ThumbLoader.load));
-    final out = got.where((b) => b != null && b.isNotEmpty).cast<Uint8List>().toList();
-    if (!mounted || gen != _gen) return;
-    _spin?.cancel();
-    setState(() {
-      _kids = out;
-      _loading = false;
-      _progress = 1;
-    });
-  }
-
-  // ---- 绘制 ----
 
   Widget _img(Uint8List b, {double? w, double? h}) {
     final dpr = MediaQuery.devicePixelRatioOf(context);
@@ -948,10 +765,9 @@ class _GridThumbState extends State<GridThumb> {
     );
   }
 
-  Widget _mosaic(double side) {
-    final kids = _kids;
+  Widget _mosaic(Uint8List first, List<Uint8List> kids, double side) {
     if (kids.length == 1) {
-      return SizedBox(width: side, height: side, child: _img(kids[0]));
+      return SizedBox(width: side, height: side, child: _img(first));
     }
     Widget row(int a, int b) {
       return Expanded(
@@ -997,7 +813,6 @@ class _GridThumbState extends State<GridThumb> {
 
   @override
   Widget build(BuildContext context) {
-    _ready = true;
     final radius = BorderRadius.circular(widget.borderRadius);
     final fallback = FileTile(
       type: widget.file.type,
@@ -1006,48 +821,59 @@ class _GridThumbState extends State<GridThumb> {
       borderRadius: widget.borderRadius,
     );
 
-    // 文件夹：能拿到里面的图就画马赛克（太小的格子（列表行）还是画图标，
-    // 44px 里再切四宫格只会糊成一团）
-    if (widget.file.isDir) {
-      final kids = widget.size >= 56 ? _kids : const <Uint8List>[];
-      if (kids.isNotEmpty) {
-        final side = widget.size;
-        // 必须给死尺寸：网格项里 Column 给的是「无限高」约束，
-        // Stack(fit: expand) 拿到无限约束会直接布局失败（整屏格子全白）。
-        return SizedBox(
-          width: side,
-          height: side,
-          child: ClipRRect(
-            borderRadius: radius,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ColoredBox(color: AppColors.surface, child: _mosaic(side)),
-                Positioned(left: 4, bottom: 4, child: _folderBadge()),
-              ],
-            ),
-          ),
-        );
-      }
-      return _withProgress(fallback, radius);
-    }
+    // 纯文本 / 压缩包之类：服务端出不来封面，直接画图标，连请求都不发
+    if (!wantsThumb(widget.file)) return fallback;
 
-    final b = _bytes;
-    if (b != null) {
-      return ClipRRect(
-        borderRadius: radius,
-        child: SizedBox(
-          width: widget.size,
-          height: widget.size,
-          child: _img(b),
-        ),
-      );
-    }
-    return _withProgress(fallback, radius);
+    final isDir = widget.file.isDir;
+    return ValueListenableBuilder<ThumbState>(
+      valueListenable: ThumbStore.watch(_uri, isDir: isDir),
+      builder: (context, st, _) {
+        if (isDir) {
+          // 太小的格子（列表行 44px）四宫格只会糊成一团，还是画图标
+          final kids = widget.size >= 56 ? st.kids : const <Uint8List>[];
+          if (kids.isNotEmpty) {
+            final side = widget.size;
+            // 必须给死尺寸：网格项把它放在 Column 里，拿到的是无限高约束，
+            // Stack(fit: expand) 遇无限约束会直接布局失败（整屏空白）。
+            return SizedBox(
+              width: side,
+              height: side,
+              child: ClipRRect(
+                borderRadius: radius,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ColoredBox(
+                      color: AppColors.surface,
+                      child: _mosaic(kids.first, kids, side),
+                    ),
+                    Positioned(left: 4, bottom: 4, child: _folderBadge()),
+                  ],
+                ),
+              ),
+            );
+          }
+          return _withProgress(fallback, radius, st);
+        }
+
+        final b = st.bytes;
+        if (b != null && b.isNotEmpty) {
+          return ClipRRect(
+            borderRadius: radius,
+            child: SizedBox(
+              width: widget.size,
+              height: widget.size,
+              child: _img(b),
+            ),
+          );
+        }
+        return _withProgress(fallback, radius, st);
+      },
+    );
   }
 
-  /// 占位 + 底部进度线
-  Widget _withProgress(Widget fallback, BorderRadius radius) {
+  /// 占位 + 底部进度线（加载中才有）
+  Widget _withProgress(Widget fallback, BorderRadius radius, ThumbState st) {
     return ClipRRect(
       borderRadius: radius,
       child: SizedBox(
@@ -1057,12 +883,12 @@ class _GridThumbState extends State<GridThumb> {
           fit: StackFit.expand,
           children: [
             fallback,
-            if (_loading && widget.progressLine)
+            if (st.loading)
               Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: _ThumbProgressLine(value: _progress),
+                left: 5,
+                right: 5,
+                bottom: 5,
+                child: _ThumbProgressLine(progress: st.progress),
               ),
           ],
         ),
@@ -1071,37 +897,27 @@ class _GridThumbState extends State<GridThumb> {
   }
 }
 
-/// 加载进度：一条从左往右变长的蓝线
+/// 缩略图加载进度线。
+///
+/// 服务端给了 `Content-Length` 就是**真实下载比例**；没给（chunked）则走
+/// 不确定态（一条来回扫的短条），而不是拿缓动的假进度糊到 90% —— 假进度
+/// 看着像快好了、实际还差很远，比不显示更误导。
 class _ThumbProgressLine extends StatelessWidget {
-  final double value;
+  /// 0~1 真实进度；小于 0 表示总量未知
+  final double progress;
 
-  const _ThumbProgressLine({required this.value});
+  const _ThumbProgressLine({required this.progress});
 
   @override
   Widget build(BuildContext context) {
-    final v = value.isNaN ? 0.0 : value.clamp(0.0, 1.0).toDouble();
-    return SizedBox(
-      height: 2.5,
-      child: LayoutBuilder(
-        builder: (context, c) {
-          final w = c.maxWidth.isFinite ? c.maxWidth : 0.0;
-          return Stack(
-            children: [
-              Positioned.fill(
-                child: ColoredBox(color: AppColors.primary.withValues(alpha: 0.16)),
-              ),
-              AnimatedPositioned(
-                duration: const Duration(milliseconds: 180),
-                curve: Curves.easeOut,
-                left: 0,
-                top: 0,
-                bottom: 0,
-                width: w * v,
-                child: ColoredBox(color: AppColors.primary),
-              ),
-            ],
-          );
-        },
+    final unknown = progress < 0;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(4),
+      child: LinearProgressIndicator(
+        value: unknown ? null : progress.clamp(0.0, 1.0).toDouble(),
+        minHeight: 3.5,
+        backgroundColor: AppColors.primary.withValues(alpha: 0.20),
+        valueColor: AlwaysStoppedAnimation<Color>(AppColors.primary),
       ),
     );
   }
@@ -2393,6 +2209,8 @@ class ThumbRetryPill extends StatelessWidget {
           FilledButton(
             onPressed: () {
               Navigator.of(c).pop();
+              // 让仓库里没成功的条目重新开跑，同时通知旧的 UriThumb
+              ThumbStore.retryAll();
               ThumbDiag.retryAll();
             },
             child: const Text('全部重试'),

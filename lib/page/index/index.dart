@@ -27,9 +27,9 @@ import '../../util/CategoryFilter.dart';
 import '../../util/AppRoute.dart';
 import '../../util/DownloadManager.dart';
 import '../../util/ErrorText.dart';
-import '../../util/FolderPreview.dart';
 import '../../util/SpUtils.dart';
 import '../../util/ThumbDiag.dart';
+import '../../util/ThumbStore.dart';
 import '../../util/UploadManager.dart';
 import '../../util/WorkflowTaskManager.dart';
 
@@ -194,6 +194,7 @@ class _IndexState extends State<Index>
     UploadManager.instance.listChanged.removeListener(_onUploadChanged);
     WorkflowTaskManager.instance.removeListener(_onWorkflowTaskChanged);
     _warmTimer?.cancel();
+    _sweepTimer?.cancel();
     super.dispose();
   }
 
@@ -680,25 +681,34 @@ class _IndexState extends State<Index>
   /// 等格子建出来时多半已是内存命中，直接开下图片。并发由 FileApi 的闸门
   /// 控制，同一 URI 在途只发一次，不会重复打服务端。
   void _warmThumbs() {
-    // 延后一点再预热：缩略图直链接口在服务端是「现场转码」，一屏 60 个
-    // 请求同时压进并发闸门，会把首屏那十几张真正在看的图挤到队尾
-    // （表现就是「进目录先空白一片，过一会儿才一张张冒出来」）。
-    // 让可见格子先独占名额，再补后面的。
+    // 预热的是**格子要读的那份状态**（ThumbStore），不是另外去拉一遍直链。
+    // 同一个 URI 在 store 里只有一条链，所以预热和格子谁先到都只发一次请求。
     _warmTimer?.cancel();
-    _warmTimer = Timer(const Duration(milliseconds: 700), () {
+    _warmTimer = Timer(const Duration(milliseconds: 400), () {
       if (!mounted) return;
-      var n = 0;
-      for (final f in currentList) {
-        if (n >= 16) break;
-        if (!fileHasThumb(f)) continue;
-        n++;
-        unawaited(
-            FileApi.getThumbnailUrl(f.path).catchError((Object _) => null));
-      }
+      ThumbStore.sweep(currentList, limit: 24);
     });
   }
 
   Timer? _warmTimer;
+
+  /// 翻页动画结束（约 320ms）后再扫一遍。
+  ///
+  /// 首次进目录时，格子的第一轮加载可能赶在动画/布局过程中，某些条目会
+  /// 因为时序原因没真正跑起来；动画收尾时补一次扫描，把「该有图却什么都没
+  /// 发生」的条目重新推起来。store 内部幂等，已经有结果/正在跑的直接跳过。
+  void _sweepAfterNav() {
+    _sweepTimer?.cancel();
+    _sweepTimer = Timer(const Duration(milliseconds: 520), () {
+      if (!mounted) return;
+      ThumbStore.sweep(currentList);
+      _sweepTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted) ThumbStore.sweep(currentList);
+      });
+    });
+  }
+
+  Timer? _sweepTimer;
 
   /// 切换目录的统一入口：先给「正在加载」的反馈，拿到数据后再播横向翻页动画。
   ///
@@ -732,6 +742,7 @@ class _IndexState extends State<Index>
         _navSerial++;
       });
       _warmThumbs();
+      _sweepAfterNav();
       _saveFolderStack();
     } catch (e) {
       if (mounted) setState(() => _dirLoading = false);
@@ -748,7 +759,7 @@ class _IndexState extends State<Index>
     // 从某个文件夹退出来：它的「里面有什么」可能已经变了（上传/删除/新建），
     // 父目录里那个格子要重取一次预览
     if (_folderStack.isNotEmpty) {
-      FolderPreview.invalidate(_folderStack.last.path);
+      ThumbStore.invalidateFolder(_folderStack.last.path);
     }
     _changeDir(menu, dir: -1, apply: () => _folderStack.removeLast());
   }

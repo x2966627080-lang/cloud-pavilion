@@ -21,8 +21,15 @@ class ThumbLoader {
   ThumbLoader._();
 
   /// 同时进行的「取直链 + 下载」任务数。
-  /// 缩略图是一次一图的小请求，6 个并发足够跑满首屏，又不会把服务端打爆。
-  static final AsyncGate _gate = AsyncGate(6);
+  ///
+  /// 从 6 提到 10：进出目录时上一个目录可能还有几张在飞（它们不会因为页面
+  /// 销毁而中止），6 个名额被占满时新目录的图就要在队列里干等 —— 表现就是
+  /// 「刚进文件夹一片图标，过几秒/切一下视图才出来」。多给几个名额后，
+  /// 新目录的图基本能立刻拿到名额。
+  ///
+  /// 排队上限也收紧到 8 秒：等太久不如早点失败、交给下一轮重试。
+  static final AsyncGate _gate =
+      AsyncGate(10, queueTimeout: const Duration(seconds: 8));
 
   /// 内存缓存（插入序 = LRU 近似），按总字节数封顶
   static final Map<String, Uint8List> _mem = {};
@@ -59,14 +66,14 @@ class ThumbLoader {
 
   static Future<Uint8List?> load(
     String uri, {
-    void Function(double progress)? onProgress,
+    void Function(int received, int? total)? onProgress,
     bool force = false,
   }) {
     if (uri.isEmpty) return Future.value(null);
     if (!force) {
       final hit = _mem[uri];
       if (hit != null) {
-        onProgress?.call(1);
+        onProgress?.call(hit.length, hit.length);
         return Future.value(hit);
       }
     } else {
@@ -77,8 +84,12 @@ class ThumbLoader {
     if (running != null) return running;
 
     late final Future<Uint8List?> f;
+    // 兜底超时：闸门排队 + 下载最长给 25 秒。超时这条在途记录必须清掉，
+    // 否则后面每一次请求都会拿到这个已经死掉的 Future，这个 URI 就永久卡住
+    // （「退出重进也不行」的那种）。
     f = _gate
         .run(() => _fetch(uri, onProgress))
+        .timeout(const Duration(seconds: 25), onTimeout: () => null)
         .catchError((Object _) => null)
         .whenComplete(() => _inflight.remove(uri));
     _inflight[uri] = f;
@@ -88,7 +99,7 @@ class ThumbLoader {
   /// 真正的加载流程：磁盘 → 直链 → 下载。失败一律返回 null。
   static Future<Uint8List?> _fetch(
     String uri,
-    void Function(double)? onProgress,
+    void Function(int received, int? total)? onProgress,
   ) async {
     final key = 'thumb:$uri';
 
@@ -99,7 +110,7 @@ class ThumbLoader {
         final b = await _read(hit);
         if (b != null && b.isNotEmpty) {
           _put(uri, b);
-          onProgress?.call(1);
+          onProgress?.call(b.length, b.length);
           return b;
         }
         // 缓存里是坏文件（旧版本留下的 HTML 错误页等）：剔掉重下
@@ -121,16 +132,12 @@ class ThumbLoader {
       final file = await ImageDiskCache.fetch(
         url,
         key: key,
-        onProgress: (got, total) {
-          if (total == null || total <= 0) return;
-          final p = (got / total).clamp(0.0, 1.0).toDouble();
-          onProgress?.call(p);
-        },
+        onProgress: (got, total) => onProgress?.call(got, total),
       );
       final b = await _read(file);
       if (b == null || b.isEmpty) return null;
       _put(uri, b);
-      onProgress?.call(1);
+      onProgress?.call(b.length, b.length);
       return b;
     } on HttpStatusException catch (e) {
       // 直链过期：换一条新的，下次调用自然就拿到了
@@ -155,6 +162,14 @@ class ThumbLoader {
     } catch (_) {
       return null;
     }
+  }
+
+  /// 放弃某个 URI 的在途登记。
+  ///
+  /// 请求本身没法强杀（可能在闸门里排着），但必须把「在途」这条记录摘掉：
+  /// 否则后续每次 load 都会直接拿到那个可能永远不完成的 Future。
+  static void abandon(String uri) {
+    _inflight.remove(uri);
   }
 
   /// 切账号 / 清缓存时整体重置
