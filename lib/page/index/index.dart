@@ -166,6 +166,7 @@ class _IndexState extends State<Index>
     AppBack.goStorageRoot.removeListener(_onBackToRoot);
     UploadManager.instance.listChanged.removeListener(_onUploadChanged);
     WorkflowTaskManager.instance.removeListener(_onWorkflowTaskChanged);
+    _warmTimer?.cancel();
     super.dispose();
   }
 
@@ -645,15 +646,25 @@ class _IndexState extends State<Index>
   /// 等格子建出来时多半已是内存命中，直接开下图片。并发由 FileApi 的闸门
   /// 控制，同一 URI 在途只发一次，不会重复打服务端。
   void _warmThumbs() {
-    var n = 0;
-    for (final f in currentList) {
-      if (n >= 60) break;
-      if (!fileHasThumb(f)) continue;
-      n++;
-      unawaited(
-          FileApi.getThumbnailUrl(f.path).catchError((Object _) => null));
-    }
+    // 延后一点再预热：缩略图直链接口在服务端是「现场转码」，一屏 60 个
+    // 请求同时压进并发闸门，会把首屏那十几张真正在看的图挤到队尾
+    // （表现就是「进目录先空白一片，过一会儿才一张张冒出来」）。
+    // 让可见格子先独占名额，再补后面的。
+    _warmTimer?.cancel();
+    _warmTimer = Timer(const Duration(milliseconds: 700), () {
+      if (!mounted) return;
+      var n = 0;
+      for (final f in currentList) {
+        if (n >= 16) break;
+        if (!fileHasThumb(f)) continue;
+        n++;
+        unawaited(
+            FileApi.getThumbnailUrl(f.path).catchError((Object _) => null));
+      }
+    });
   }
+
+  Timer? _warmTimer;
 
   /// 切换目录的统一入口：先给「正在加载」的反馈，拿到数据后再播横向翻页动画。
   ///

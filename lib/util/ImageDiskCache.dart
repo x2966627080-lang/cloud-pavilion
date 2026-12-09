@@ -109,13 +109,20 @@ class ImageDiskCache {
   ///
   /// [expectImage] 为 true 时校验文件头，不是图片（HTML 错误页等）就丢弃并抛错，
   /// 绝不落进缓存，避免「永久破图」。
+  static final Map<String, void Function(int received, int? total)> _progress =
+      {};
+
   static Future<File> fetch(
     String url, {
     Map<String, String>? headers,
     String? key,
     bool expectImage = true,
+    void Function(int received, int? total)? onProgress,
   }) {
     final cacheKey = key ?? url;
+    // 同一 key 并发下载时只有一个真实请求，进度回调挂在共用的槽位上：
+    // 后来者覆盖前者即可（缩略图格子一屏只显示一条线，不需要广播）。
+    if (onProgress != null) _progress[cacheKey] = onProgress;
     return _inflight.putIfAbsent(cacheKey, () async {
       try {
         final d = await dir();
@@ -139,9 +146,17 @@ class ImageDiskCache {
             throw HttpStatusException(resp.statusCode);
           }
           final sink = part.openWrite();
+          final total = resp.contentLength > 0 ? resp.contentLength : null;
+          var received = 0;
           try {
             // 硬超时：body 卡住时直接掐断连接，否则名额会被永久占住
-            final body = resp.forEach(sink.add).catchError((Object _) {});
+            final body = resp.forEach((chunk) {
+              sink.add(chunk);
+              received += chunk.length;
+              try {
+                _progress[cacheKey]?.call(received, total);
+              } catch (_) {}
+            }).catchError((Object _) {});
             await body.timeout(_bodyTimeout, onTimeout: () {
               req.abort();
               throw TimeoutException('图片下载超时', _bodyTimeout);
@@ -184,6 +199,7 @@ class ImageDiskCache {
         return dest;
       } finally {
         _inflight.remove(cacheKey);
+        _progress.remove(cacheKey);
       }
     });
   }
