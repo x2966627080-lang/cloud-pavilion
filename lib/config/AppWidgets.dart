@@ -273,6 +273,7 @@ class _UriThumbState extends State<UriThumb> {
   int _gen = 0;
   int _relink = 0;
   int _autoRetry = 0;
+  int _tick = 0;
   Timer? _retryTimer;
 
   @override
@@ -362,7 +363,13 @@ class _UriThumbState extends State<UriThumb> {
     _autoRetry++;
     _retryTimer?.cancel();
     _retryTimer = Timer(const Duration(seconds: 5), () {
-      if (mounted && (_url == null || _url!.isEmpty)) _load(force: true);
+      if (!mounted) return;
+      _cache.remove(widget.uri);
+      setState(() {
+        _url = null;
+        _tick++;
+      });
+      _load(force: true);
     });
   }
 
@@ -399,6 +406,7 @@ class _UriThumbState extends State<UriThumb> {
         errorBuilder: (_, __) => fallback,
         onLinkExpired: _onLinkExpired,
         onError: (_) => _scheduleRetry(),
+        reloadToken: _tick,
       ),
     );
   }
@@ -468,6 +476,10 @@ class CachedImage extends StatefulWidget {
   /// 避免一张图因为一时的网络抖动就永久停在类型图标上。
   final void Function(Object error)? onError;
 
+  /// 重载令牌：URL 没变但上层要求重新下载时，把它 +1 即可
+  /// （URL 相同时 didUpdateWidget 默认不会重来，会一直停在失败的占位）。
+  final int reloadToken;
+
   const CachedImage({
     super.key,
     required this.url,
@@ -479,6 +491,7 @@ class CachedImage extends StatefulWidget {
     this.cacheKey,
     this.onLinkExpired,
     this.onError,
+    this.reloadToken = 0,
   });
 
   @override
@@ -504,7 +517,8 @@ class _CachedImageState extends State<CachedImage> {
   @override
   void didUpdateWidget(covariant CachedImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) {
+    if (oldWidget.url != widget.url ||
+        oldWidget.reloadToken != widget.reloadToken) {
       _purged = false;
       _load();
     }
@@ -630,6 +644,9 @@ class _GridThumbState extends State<GridThumb> {
   int _autoRetry = 0;
   Timer? _retryTimer;
 
+  /// 重载令牌：让 CachedImage 在 URL 未变时也重新下载
+  int _tick = 0;
+
   @override
   void initState() {
     super.initState();
@@ -722,12 +739,20 @@ class _GridThumbState extends State<GridThumb> {
   ///
   /// 服务端缩略图是现场转码，刚进目录那几秒最容易排队失败；
   /// 若就此定格成类型图标，用户看到的就是「有些图永远不加载」。
+  /// 重试时把直链和图片一起丢掉重来（下载失败的情形下 URL 是有的，
+  /// 光重试直链不会让 CachedImage 重新下载）。
   void _scheduleRetry() {
     if (_autoRetry >= 2 || !mounted) return;
     _autoRetry++;
     _retryTimer?.cancel();
     _retryTimer = Timer(const Duration(seconds: 5), () {
-      if (mounted && (_url == null || _url!.isEmpty)) _load(force: true);
+      if (!mounted) return;
+      _cache.remove(widget.file.path);
+      setState(() {
+        _url = null;
+        _tick++;
+      });
+      _load(force: true);
     });
   }
 
@@ -752,6 +777,7 @@ class _GridThumbState extends State<GridThumb> {
         errorBuilder: (_, __) => fallback,
         onLinkExpired: _onLinkExpired,
         onError: (_) => _scheduleRetry(),
+        reloadToken: _tick,
       ),
     );
   }
