@@ -18,8 +18,21 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 全局实例（main 中 AudioService.init 创建后赋值）
   static ReveAudioHandler? instance;
 
+  /// 通知栏上一曲 / 下一曲的实现由播放服务注入。
+  ///
+  /// 播放器现在是**单曲源**（一次只加载一首），`_player.sequence` 长度恒为 1，
+  /// 通知栏自己 seek 是切不动的，必须回到 [AudioPlayerService] 里换歌。
+  static Future<void> Function()? onSkipNext;
+  static Future<void> Function()? onSkipPrevious;
+
   final AudioPlayer _player = AudioPlayer();
   bool _playing = false;
+
+  /// 通知栏队列里的「当前曲目下标」。
+  ///
+  /// 单曲源时 `playbackEvent.currentIndex` 恒为 0，不能拿它当播放列表下标，
+  /// 否则通知栏永远显示播放列表的第一首。
+  int? _queueIndex;
 
   AudioPlayer get player => _player;
 
@@ -40,13 +53,21 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   @override
   Future<void> seek(Duration position) => _player.seek(position);
 
-  /// 下一曲：列表循环（最后一首回到第一首）
+  /// 下一曲：交给播放服务（列表循环，最后一首回到第一首）
   @override
-  Future<void> skipToNext() => _skipRelative(1);
+  Future<void> skipToNext() async {
+    final cb = onSkipNext;
+    if (cb != null) return cb();
+    await _skipRelative(1);
+  }
 
-  /// 上一曲：列表循环（第一首回到最后一首）
+  /// 上一曲：交给播放服务（列表循环，第一首回到最后一首）
   @override
-  Future<void> skipToPrevious() => _skipRelative(-1);
+  Future<void> skipToPrevious() async {
+    final cb = onSkipPrevious;
+    if (cb != null) return cb();
+    await _skipRelative(-1);
+  }
 
   Future<void> _skipRelative(int delta) async {
     final len = _player.sequence?.length ?? 0;
@@ -59,12 +80,34 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> skipToQueueItem(int index) =>
       _player.seek(Duration.zero, index: index);
 
-  /// 更新播放队列（加载新播放源后调用）
+  /// 更新播放队列（播放列表变化后调用）
   void setQueue(List<MediaItem> items, int index) {
     queue.add(items);
+    _queueIndex = index;
     if (index >= 0 && index < items.length) {
       mediaItem.add(items[index]);
     }
+    _broadcastState();
+  }
+
+  /// 切换当前曲目（单曲源加载完成后由播放服务调用）
+  void setCurrentIndex(int index) {
+    _queueIndex = index;
+    final items = queue.value;
+    if (index >= 0 && index < items.length) {
+      mediaItem.add(items[index]);
+    }
+    _broadcastState();
+  }
+
+  /// 时长就绪后写入队列：系统媒体面板 / 通知栏才会出现可拖动进度条
+  void updateDuration(int index, Duration duration) {
+    final items = List.of(queue.value);
+    if (index < 0 || index >= items.length) return;
+    if (items[index].duration == duration) return;
+    items[index] = items[index].copyWith(duration: duration);
+    queue.add(items);
+    if (index == _queueIndex) mediaItem.add(items[index]);
     _broadcastState();
   }
 
@@ -72,6 +115,7 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 避免系统媒体面板残留旧歌曲且仍可播放
   void clear() {
     _playing = false;
+    _queueIndex = null;
     queue.add([]);
     mediaItem.add(null);
     _broadcastState();
@@ -84,7 +128,7 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final updated = items[index].copyWith(artUri: artUri);
     items[index] = updated;
     queue.add(items);
-    if (index == playbackState.value.queueIndex) {
+    if (index == _queueIndex) {
       mediaItem.add(updated);
     }
     _broadcastState();
@@ -106,7 +150,7 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
     items[index] = updated;
     queue.add(items);
-    if (index == playbackState.value.queueIndex) {
+    if (index == _queueIndex) {
       mediaItem.add(updated);
     }
     _broadcastState();
@@ -115,7 +159,8 @@ class ReveAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 广播最新播放状态到系统媒体会话（决定通知栏按钮与当前曲目信息）
   void _broadcastState([PlaybackEvent? event]) {
     final e = event ?? _player.playbackEvent;
-    final idx = e.currentIndex;
+    // 单曲源时播放器的 currentIndex 恒为 0：通知栏要用播放列表的下标
+    final idx = _queueIndex ?? e.currentIndex;
     // 实时同步当前曲目到通知栏：切歌 / 封面 / 时长就绪后立即刷新
     if (idx != null && idx >= 0 && idx < queue.value.length) {
       var item = queue.value[idx];

@@ -155,10 +155,19 @@ void main() {
       expect(UploadManager.instance.tasks, isEmpty);
     });
 
-    test('并发数恢复并限制在 1~20', () async {
-      SharedPreferences.setMockInitialValues({'uploadConcurrency': 99});
+    test('并发数恢复并限制在 1~100', () async {
+      // 服务端 max_parallel_transfer 已提到 100，客户端上限同步放宽；
+      // 越界值必须被夹住，否则会拿一个荒唐的并发去打服务端
+      SharedPreferences.setMockInitialValues({'uploadConcurrency': 9999});
       await UploadManager.instance.restore();
-      expect(UploadManager.instance.maxConcurrent, 20);
+      expect(UploadManager.instance.maxConcurrent, 100);
+    });
+
+    test('用户手动设置过并发后，不再被一次性迁移覆盖', () async {
+      SharedPreferences.setMockInitialValues(
+          {'uploadConcurrency': 7, 'uploadConc100': true});
+      await UploadManager.instance.restore();
+      expect(UploadManager.instance.maxConcurrent, 7);
     });
   });
 }

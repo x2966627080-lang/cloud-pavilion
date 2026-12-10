@@ -78,26 +78,41 @@ class CloudreveThumbSource implements ThumbSource {
     }
 
     // 3) 下载（并发 / 卡死检测在 ImageDiskCache 里）
-    try {
-      final file = await ImageDiskCache.fetch(url, key: key, onProgress: onProgress);
-      final b = await file.readAsBytes();
-      if (b.isEmpty) throw const ThumbError('返回的是空文件', terminal: true);
-      return b;
-    } on ThumbError {
-      rethrow;
-    } on HttpStatusException catch (e) {
-      if (e.isLinkExpired) {
-        try {
-          await FileApi.invalidateThumbUrl(uri);
-        } catch (_) {}
-      }
+    //
+    // 直链过期（403/404）与「这个文件根本没有缩略图」在 HTTP 上长得一样，
+    // 区别在于前者换一条新直链就好了。所以这里最多试两次：
+    // 第一次遇到 403/404 就用新直链重来，第二次还失败就是确定答案 ——
+    // 必须标成 terminal，否则界面会永远挂一条「加载中」的蓝线。
+    for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        await ImageDiskCache.remove(url, key: key);
-      } catch (_) {}
-      throw ThumbError('HTTP ${e.statusCode}');
-    } catch (e) {
-      throw ThumbError(_reason(e, '下载失败'));
+        final file =
+            await ImageDiskCache.fetch(url!, key: key, onProgress: onProgress);
+        final b = await file.readAsBytes();
+        if (b.isEmpty) throw const ThumbError('返回的是空文件', terminal: true);
+        return b;
+      } on HttpStatusException catch (e) {
+        if (e.isLinkExpired && attempt == 0) {
+          try {
+            await FileApi.invalidateThumbUrl(uri);
+          } catch (_) {}
+          try {
+            await ImageDiskCache.remove(url!, key: key);
+          } catch (_) {}
+          url = await FileApi.getThumbnailUrl(uri);
+          if (url == null || url.isEmpty) {
+            throw const ThumbError('服务端没有给出缩略图', terminal: true);
+          }
+          continue;
+        }
+        final code = e.statusCode;
+        // 4xx 是确定答案（无缩略图 / 无权限）：重试一万次也是同样结果
+        throw ThumbError('HTTP $code',
+            terminal: code >= 400 && code < 500 && code != 408 && code != 429);
+      } catch (e) {
+        throw ThumbError(_reason(e, '下载失败'));
+      }
     }
+    throw const ThumbError('缩略图下载失败');
   }
 
   @override

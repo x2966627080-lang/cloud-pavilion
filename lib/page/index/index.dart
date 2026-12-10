@@ -1122,6 +1122,16 @@ class _IndexState extends State<Index>
   /// 两者的区分全靠这个标记（Draggable 的 onDragEnd 都会回调）。
   bool _dragMoved = false;
 
+  /// 本次拖动累计移动的距离（像素）。
+  ///
+  /// 手指按在屏幕上几乎不可能完全静止，几百毫秒里飘 1~2px 是常态；
+  /// 只看「有没有 onDragUpdate」会把这种微动当成拖动 —— 用户想长按进多选，
+  /// 结果文件被拖起来、松手还可能落进某个文件夹里被移走。
+  double _dragDistance = 0;
+
+  /// 超过这个距离才算「真的在拖」
+  static const double _dragThreshold = 14;
+
   /// 非多选态才允许拖动（多选态里长按是用来连选的）
   bool get _canDrag => !selectionMode;
 
@@ -1145,15 +1155,22 @@ class _IndexState extends State<Index>
     if (!_canDrag) return body;
     return LongPressDraggable<FileItemModel>(
       data: obj,
-      delay: const Duration(milliseconds: 320),
+      delay: const Duration(milliseconds: 650),
       hapticFeedbackOnStart: true,
       feedback: _dragFeedback(obj),
       childWhenDragging: Opacity(opacity: 0.35, child: body),
-      onDragStarted: () => _dragMoved = false,
-      onDragUpdate: (_) => _dragMoved = true,
+      // 650ms 才允许抓起：给「长按进多选」留足反应时间
+      onDragStarted: () {
+        _dragMoved = false;
+        _dragDistance = 0;
+      },
+      onDragUpdate: (details) {
+        _dragDistance += details.delta.distance;
+        if (_dragDistance > _dragThreshold) _dragMoved = true;
+      },
       onDragEnd: (details) {
         if (details.wasAccepted || _dragMoved) return;
-        // 长按没挪动就松手：保持老行为，进入多选并选中这一项
+        // 长按没挪动就松手：进入多选并选中这一项
         setSelectionMode(true);
         toggleSelect(obj);
       },
@@ -1164,7 +1181,8 @@ class _IndexState extends State<Index>
   /// 文件夹作为放置目标：有东西悬在上面时描边高亮
   Widget _dropZone(FileItemModel folder, Widget child) {
     return DragTarget<FileItemModel>(
-      onWillAcceptWithDetails: (d) => _canDropInto(d.data, folder),
+      // 只有真的拖动过才接受放置：长按没挪动的松手不该移动文件
+      onWillAcceptWithDetails: (d) => _dragMoved && _canDropInto(d.data, folder),
       onAcceptWithDetails: (d) => _dropInto(d.data, folder),
       builder: (context, candidate, rejected) {
         final hot = candidate.isNotEmpty;

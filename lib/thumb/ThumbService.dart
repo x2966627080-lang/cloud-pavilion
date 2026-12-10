@@ -225,16 +225,22 @@ class _Entry {
     state.value = ThumbState(phase: ThumbPhase.idle, kids: cur.kids);
   }
 
-  void _start() {
+  /// 启动一次加载。
+  ///
+  /// [quiet] 为 true 时不切回「加载中」：用于已经失败过、正在后台悄悄重试的
+  /// 情况 —— 否则界面会每隔一分钟又冒出一条进度线，用户以为又卡住了。
+  void _start({bool quiet = false}) {
     if (_disposed) return;
     _running = true;
-    final cur = state.value;
-    state.value = ThumbState(
-      phase: ThumbPhase.loading,
-      bytes: cur.bytes,
-      kids: cur.kids,
-      progress: -1,
-    );
+    if (!quiet) {
+      final cur = state.value;
+      state.value = ThumbState(
+        phase: ThumbPhase.loading,
+        bytes: cur.bytes,
+        kids: cur.kids,
+        progress: -1,
+      );
+    }
     unawaited(_run());
   }
 
@@ -279,6 +285,18 @@ class _Entry {
       ThumbDiag.fail(uri, reason);
       return;
     }
+    // 暂时性失败：前三轮保持「加载中」（服务端现场转码往往就差这几秒），
+    // 之后收起进度线、改画类型图标 —— 用户抱怨的「没有封面的文件一直挂着
+    // 一条蓝色进度条」就是这里无限重试造成的。失败后仍按退避在后台重试，
+    // 一旦成功会自动换成图片。
+    if (_attempt >= 3) {
+      state.value = ThumbState(
+        phase: ThumbPhase.failed,
+        error: reason,
+        bytes: state.value.bytes,
+      );
+      ThumbDiag.fail(uri, reason);
+    }
     _scheduleRetry();
   }
 
@@ -313,7 +331,8 @@ class _Entry {
       _waitingRetry = false;
       if (_disposed || state.value.ready) return;
       if (!state.hasSubs) return; // 已经不在屏幕上了，别白耗流量
-      _start();
+      // 已经失败过的：悄悄重试，不把界面拉回「加载中」
+      _start(quiet: state.value.failed);
     });
   }
 
