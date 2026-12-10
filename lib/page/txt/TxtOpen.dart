@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart' hide Text;
 
+import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/config/AppText.dart';
+import 'package:cloudpavilion/util/AppRoute.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/page/txt/TxtEditorPage.dart';
@@ -22,6 +24,16 @@ class TxtOpen {
 
   static bool isEpub(FileItemModel f) => BookLoader.isEpub(f);
 
+  /// 用和 App 其它二级页一样的转场，并且让页面自己铺一层不透明背景。
+  ///
+  /// 这两个编辑器 / 阅读器的 `Scaffold` 底色是 `AppColors.bg`，而设了自定义
+  /// 背景图之后它是**透明**的：用默认的 MaterialPageRoute（缩放 + 淡出）退出时，
+  /// 下面的文件列表会从编辑器里透出来，看着像「两个界面叠在一起」。
+  /// 换成纯位移转场 + 自铺背景就没有这个问题了。
+  static Route<T> _route<T>(WidgetBuilder builder) => AppRoute<T>(
+        builder: (_) => AppPageSurface(child: builder(_)),
+      );
+
   /// 返回 true 表示文件可能被改过，调用方应刷新列表
   static Future<bool> open(BuildContext context, FileItemModel item) async {
     // EPUB 是打包好的电子书，没有「编辑原文」这回事，直接进阅读器
@@ -30,7 +42,7 @@ class TxtOpen {
       if (!context.mounted) return false;
       await Navigator.push<void>(
         context,
-        MaterialPageRoute(builder: (_) => TxtReaderPage(item: item)),
+        _route((_) => TxtReaderPage(item: item)),
       );
       return false;
     }
@@ -45,13 +57,13 @@ class TxtOpen {
     if (mode == 'edit') {
       final saved = await Navigator.push<bool>(
         context,
-        MaterialPageRoute(builder: (_) => TxtEditorPage(item: item)),
+        _route<bool>((_) => TxtEditorPage(item: item)),
       );
       return saved == true;
     }
     await Navigator.push<void>(
       context,
-      MaterialPageRoute(builder: (_) => TxtReaderPage(item: item)),
+      _route((_) => TxtReaderPage(item: item)),
     );
     return false;
   }

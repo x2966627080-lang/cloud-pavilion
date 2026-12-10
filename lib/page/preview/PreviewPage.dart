@@ -1,5 +1,6 @@
 import 'dart:io' show Directory, File, Platform;
 import 'dart:ui' show ImageFilter;
+import 'dart:ui' as ui show ImageDescriptor, ImmutableBuffer, Size;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart' hide Text;
@@ -12,6 +13,7 @@ import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/page/preview/PdfDocumentView.dart';
+import 'package:cloudpavilion/page/preview/PreviewGesture.dart';
 import 'package:cloudpavilion/page/tools/ShareSheet.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
@@ -101,10 +103,21 @@ class _PreviewPageState extends State<PreviewPage> {
   /// 「发送到其它 App」正在准备文件（下载原图到缓存），防重复点击
   bool _sendingFile = false;
 
-  /// 当前图片是否处于放大状态。放大时禁用 PageView 横滑，
-  /// 否则 PageView 的横滑识别器会抢走多指手势：
-  /// 表现为「放大后无法双指缩小」「拖动画面变成翻页」
+  /// 当前图片是否处于放大状态。放大时禁用翻页手势，
+  /// 把横向手势完整让给缩放 / 平移
   bool _zoomed = false;
+
+  // ---------- 横向翻页手势（自己做，不用 PageView 的拖动） ----------
+  //
+  // 交给 PageView 自己拖动的问题是：它的识别阈值极低（几像素 + 速度），
+  // 双指刚放上来的那一下、或者想放大时手指的轻微横向漂移，
+  // 都会被它判成翻页，跟双指缩放抢操作。
+  // 这里改成：PageView 完全不接收拖动，翻页只由「单指、明显横向、够长」
+  // 的手势在抬手时触发。
+  int _pointers = 0;
+  double _dx = 0;
+  double _dy = 0;
+  bool _multiTouch = false;
 
   /// 视频全屏播放中（横屏 + 隐藏顶栏 / 操作栏）
   bool _videoFullscreen = false;
@@ -240,8 +253,43 @@ class _PreviewPageState extends State<PreviewPage> {
     setState(() => _zoomed = zoomed);
   }
 
-  /// 放大状态下拖到图片边缘继续划：翻到上 / 下一张
-  /// （PageView 此时已禁用，翻页由图片自己发起）
+  void _onPagePointerDown(PointerDownEvent e) {
+    _pointers++;
+    if (_pointers == 1) {
+      _dx = 0;
+      _dy = 0;
+      _multiTouch = false;
+    } else {
+      _multiTouch = true;
+    }
+  }
+
+  void _onPagePointerMove(PointerMoveEvent e) {
+    if (_pointers != 1 || _multiTouch) return;
+    _dx += e.delta.dx;
+    _dy += e.delta.dy;
+  }
+
+  void _onPagePointerDone(PointerEvent e) {
+    if (_pointers > 0) _pointers--;
+    if (_pointers > 0) return;
+    final dx = _dx;
+    final dy = _dy;
+    _dx = 0;
+    _dy = 0;
+    // 判定放在 PreviewSwipe 里（纯函数，有单元测试盯着）：
+    // 多指出现过、图片处于放大状态、位移不够长或不够横 —— 都不翻页
+    final dir = PreviewSwipe.turnDirection(
+      dx: dx,
+      dy: dy,
+      width: context.size?.width ?? 0,
+      multiTouch: _multiTouch,
+      zoomed: _zoomed,
+    );
+    if (dir != null) _pageBySwipe(dir);
+  }
+
+  /// 翻到上 / 下一张（手势翻页与放大后拖到边缘翻页共用）
   void _pageBySwipe(int delta) {
     final target = _index + delta;
     if (target < 0 || target >= _items.length) return;
@@ -634,14 +682,16 @@ class _PreviewPageState extends State<PreviewPage> {
             child: _editing
                 ? _buildTextEditor()
                 : (_hasSiblings
-                    ? PageView.builder(
+                    // 拖动交给自己的手势判定（阈值大、必须单指），
+                    // PageView 只负责「切到第几页」的动画
+                    ? Listener(
+                        onPointerDown: _onPagePointerDown,
+                        onPointerMove: _onPagePointerMove,
+                        onPointerUp: _onPagePointerDone,
+                        onPointerCancel: _onPagePointerDone,
+                        child: PageView.builder(
                         controller: _pageController,
-                        // 图片放大期间禁止翻页，把横向手势完整让给 InteractiveViewer，
-                        // 这样拖动平移、双指缩小都能正常工作；
-                        // 翻页改由图片拖到边缘后自行发起（见 _pageBySwipe）
-                        physics: _zoomed
-                            ? const NeverScrollableScrollPhysics()
-                            : null,
+                        physics: const NeverScrollableScrollPhysics(),
                         onPageChanged: (i) {
                           final prev = _current.path;
                           _setImmersive(false);
@@ -656,7 +706,8 @@ class _PreviewPageState extends State<PreviewPage> {
                         },
                         itemCount: _items.length,
                         itemBuilder: (context, i) => _buildPage(_items[i]),
-                      )
+                      ),
+                    )
                     : _buildPage(_current)),
           ),
           if (!_editing) _buildTopBar(),
@@ -1320,8 +1371,14 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
 
   /// 原图文件 / 先垫上的缩略图 / 加载失败
   File? _fullFile;
-  File? _thumbFile;
-  Object? _loadError;
+
+  /// 原图的真实像素尺寸（只读文件头，不解码整张）
+  ///
+  /// 有了它才能：① 按真实分辨率解码，超高清图不再一放大就糊；
+  /// ② 算出「最多能放大到几倍」——以前固定 5 倍，8000px 的图也放不到原生像素。
+  ui.Size? _native;
+
+  File? _thumbFile;  Object? _loadError;
 
   /// 先摸缩略图：列表页多半已经下过，磁盘命中就能立刻出图，
   /// 不用盯着黑屏等几 MB 的原图——「点开图片半天没反应」的观感主要来自这里。
@@ -1354,6 +1411,7 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
             _fullFile = cached;
             _loadError = null;
           });
+          _probeNative(cached);
           return;
         }
         final file = await ImageDiskCache.fetch(url, key: widget.cacheKey);
@@ -1362,6 +1420,7 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
           _fullFile = file;
           _loadError = null;
         });
+        _probeNative(file);
         return;
       } catch (e) {
         if (!mounted || url != widget.url) return;
@@ -1373,6 +1432,23 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
         }
         await Future.delayed(const Duration(milliseconds: 500));
       }
+    }
+  }
+
+  /// 只读文件头拿真实像素尺寸（比解码整张快几个数量级）
+  Future<void> _probeNative(File f) async {
+    if (_native != null) return;
+    try {
+      final buf = await ui.ImmutableBuffer.fromFilePath(f.path);
+      final desc = await ui.ImageDescriptor.encoded(buf);
+      final w = desc.width;
+      final h = desc.height;
+      desc.dispose();
+      buf.dispose();
+      if (!mounted || w <= 0 || h <= 0) return;
+      setState(() => _native = ui.Size(w.toDouble(), h.toDouble()));
+    } catch (_) {
+      // 探测失败就退回「按屏幕宽度解码」的老策略
     }
   }
 
@@ -1474,15 +1550,28 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
         onTap: widget.onTap,
         onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
         onDoubleTap: _handleDoubleTap,
-        child: InteractiveViewer(
-          transformationController: _tc,
-          // 缩到刚好铺满即停，不再往下缩，边界更符合相册直觉
-          minScale: 1,
-          maxScale: _maxScale,
-          clipBehavior: Clip.hardEdge,
-          child: Center(
-            child: _buildImageLayer(context),
-          ),
+        child: LayoutBuilder(
+          builder: (context, cons) {
+            // 最多放大到「一个原生像素对应一个屏幕像素」左右：
+            // 8000px 的超高清图可以放到 7 倍以上，1000px 的小图放到 3 倍就够，
+            // 不再是一刀切的 5 倍
+            final maxScale = PreviewZoom.maxScale(
+              _native,
+              cons.maxWidth,
+              cons.maxHeight,
+              fallback: _maxScale,
+            );
+            return InteractiveViewer(
+              transformationController: _tc,
+              // 缩到刚好铺满即停，不再往下缩，边界更符合相册直觉
+              minScale: 1,
+              maxScale: maxScale,
+              clipBehavior: Clip.hardEdge,
+              child: Center(
+                child: _buildImageLayer(context),
+              ),
+            );
+          },
         ),
       ),
     );
@@ -1501,11 +1590,12 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
             strokeWidth: 2.2, color: AppColors.ink3),
       );
     }
-    // 原图按屏幕像素宽解码：放大前足够清晰，又不会把 4000px 的原图整张解进内存
-    // （4800 万像素的照片按原尺寸解码要吃 190MB 左右）
+    // 解码宽度：知道真实尺寸就按它来（封顶 4096，够铺满 2K 屏、放大也清楚），
+    // 不知道才退回「按屏幕物理像素宽」——以前固定压到 2400，
+    // 8000px 的照片一放大就是糊的，就是这个原因
     final mq = MediaQuery.of(context);
-    final decodeW =
-        (mq.size.width * mq.devicePixelRatio).round().clamp(640, 2400);
+    final screenPx = (mq.size.width * mq.devicePixelRatio).round();
+    final decodeW = PreviewZoom.decodeWidth(_native, screenPx);
     return Stack(
       alignment: Alignment.center,
       children: [
@@ -1522,6 +1612,9 @@ class _ZoomableImageViewState extends State<_ZoomableImageView> {
             fit: BoxFit.contain,
             cacheWidth: decodeW,
             gaplessPlayback: true,
+            // 放大后低质量插值就是「糊」的主因，缩放越大越明显
+            filterQuality:
+                _isZoomed ? FilterQuality.medium : FilterQuality.low,
             // 解码完成后再淡入，而不是「啪」一下整张出现
             frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
               if (wasSynchronouslyLoaded) return child;

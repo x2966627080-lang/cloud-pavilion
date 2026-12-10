@@ -37,6 +37,10 @@ void main() {
 Future<Widget> bootstrap() async {
   // 界面语言要在首帧前就位，否则会先闪一下中文再变英文
   await L10n.load();
+  // 系统语言变了（系统设置里切语言 / 每应用语言）就跟着换，
+  // 但用户手动选过语言就不打扰他
+  WidgetsBinding.instance.platformDispatcher.onLocaleChanged =
+      L10n.onSystemLocaleChanged;
   // 个性化配色（主背景 / 顶栏 / 底栏 / 主题色）要在首帧前就位，
   // 否则启动瞬间会先闪一下默认配色
   await Personalization.load();

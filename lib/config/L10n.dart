@@ -1,4 +1,7 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding;
 import 'package:cloudpavilion/util/SpUtils.dart';
 
 /// 界面语言。
@@ -39,14 +42,63 @@ class L10n {
     return s;
   }
 
+  /// 用户是否手动选过语言。没选过就跟随系统，选过就别再自作主张。
+  static bool _manual = false;
+
+  /// 当前是不是「跟随系统」
+  static bool get followSystem => !_manual;
+
+  /// 系统语言 → App 语言。只做中 / 英两档：中文（含 zh-TW / zh-HK 等）
+  /// 给中文，其它一律英文。
+  static AppLang systemLang() {
+    // 走 WidgetsBinding 而不是 dart:ui 的原生实例：
+    // ① 这是 Flutter 官方推荐的读法（每应用语言 / 多窗口都取得到）；
+    // ② 测试里可以用 platformDispatcher.localeTestValue 改它。
+    ui.Locale? locale;
+    try {
+      locale = WidgetsBinding.instance.platformDispatcher.locale;
+    } catch (_) {
+      try {
+        locale = ui.PlatformDispatcher.instance.locale;
+      } catch (_) {
+        locale = null;
+      }
+    }
+    final code = (locale?.languageCode ?? 'zh').toLowerCase();
+    return code.startsWith('zh') ? AppLang.zh : AppLang.en;
+  }
+
   static Future<void> load() async {
-    final v = await SpUtils.getString(_prefKey, 'zh');
-    lang.value = v == 'en' ? AppLang.en : AppLang.zh;
+    // 空串 = 从没手动选过 → 跟随系统
+    final v = (await SpUtils.getString(_prefKey, '')).trim().toLowerCase();
+    if (v == 'zh' || v == 'en') {
+      _manual = true;
+      lang.value = v == 'en' ? AppLang.en : AppLang.zh;
+      return;
+    }
+    _manual = false;
+    lang.value = systemLang();
   }
 
   static Future<void> set(AppLang v) async {
+    _manual = true;
     lang.value = v;
     await SpUtils.setString(_prefKey, v == AppLang.en ? 'en' : 'zh');
+  }
+
+  /// 切回「跟随系统」（下次启动也继续跟随）
+  static Future<void> setFollowSystem() async {
+    _manual = false;
+    lang.value = systemLang();
+    await SpUtils.setString(_prefKey, '');
+  }
+
+  /// 运行中系统语言变了（Android 每应用语言 / 系统切语言），
+  /// 只在「跟随系统」模式下跟着换
+  static void onSystemLocaleChanged() {
+    if (_manual) return;
+    final v = systemLang();
+    if (v != lang.value) lang.value = v;
   }
 
   /// 中文 → 英文

@@ -238,7 +238,9 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
               iconColor: AppColors.primary,
               iconBg: AppColors.primarySoft,
               label: '语言',
-              value: L10n.isEn ? 'English' : '简体中文',
+              value: L10n.followSystem
+                  ? '跟随系统（${L10n.isEn ? 'English' : '简体中文'}）'
+                  : (L10n.isEn ? 'English' : '简体中文'),
               onTap: _showLanguageSheet,
             ),
             SettingRow(
@@ -295,6 +297,7 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
               ),
             ),
             const SizedBox(height: 8),
+            _langTile(ctx, '跟随系统（推荐）', null),
             _langTile(ctx, '简体中文', AppLang.zh),
             _langTile(ctx, 'English', AppLang.en),
             const SizedBox(height: 10),
@@ -304,17 +307,29 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
     );
   }
 
-  Widget _langTile(BuildContext ctx, String title, AppLang target) {
-    final selected = L10n.lang.value == target;
+  Widget _langTile(BuildContext ctx, String title, AppLang? target) {
+    // target == null 表示「跟随系统」
+    final selected = target == null
+        ? L10n.followSystem
+        : (!L10n.followSystem && L10n.lang.value == target);
     return ListTile(
       title: Text(title, style: const TextStyle(fontSize: 14)),
       trailing: selected
           ? Icon(Icons.check, size: 18, color: AppColors.primary)
           : null,
+      subtitle: target == null
+          ? Text(
+              L10n.isEn ? 'Follow the phone language' : '用手机当前的系统语言',
+              style: TextStyle(fontSize: 11.5, color: AppColors.ink3))
+          : null,
       onTap: () async {
         Navigator.pop(ctx);
         if (selected) return;
-        await L10n.set(target);
+        if (target == null) {
+          await L10n.setFollowSystem();
+        } else {
+          await L10n.set(target);
+        }
       },
     );
   }
