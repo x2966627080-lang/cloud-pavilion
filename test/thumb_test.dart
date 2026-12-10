@@ -194,8 +194,14 @@ void main() {
       watchIt(l);
       ThumbService.instance.ensure(uri);
       await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(fake.calls, greaterThan(before + 1));
-      expect(l.value.loading, isTrue, reason: '重试期间保持「加载中」，进度线继续走');
+      expect(fake.calls, greaterThan(before + 3), reason: '失败后会一直重试');
+      // 连失败几轮之后收起进度线（改画类型图标），但后台仍在重试 ——
+      // 这是「没有封面的文件一直挂着蓝条」的修复
+      expect(l.value.loading, isFalse);
+      expect(l.value.failed, isTrue);
+      final afterFail = fake.calls;
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(fake.calls, greaterThan(afterFail), reason: '收起进度线不等于放弃重试');
     });
 
     test('ensure 幂等：连续调用不会发出多次请求', () async {
