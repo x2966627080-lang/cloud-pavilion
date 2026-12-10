@@ -74,16 +74,20 @@ APK 放在 [Releases](https://github.com/x2966627080-lang/cloudreve-For-Android-
 ## 截图
 
 <p align="center">
-  <img src="images/01-storage.jpg" width="23%" />
-  <img src="images/02-files.jpg" width="23%" />
-  <img src="images/03-album.jpg" width="23%" />
-  <img src="images/06-transfer.jpg" width="23%" />
+  <img src="images/01-storage.jpg" width="31%" />
+  <img src="images/02-files.jpg" width="31%" />
+  <img src="images/03-images.jpg" width="31%" />
 </p>
 <p align="center">
-  <img src="images/07-preview.jpg" width="23%" />
-  <img src="images/08-player.jpg" width="23%" />
-  <img src="images/04-personalization.jpg" width="23%" />
-  <img src="images/05-account.jpg" width="23%" />
+  <sub>存储 · 文件夹里的四宫格预览 · 图片缩略图</sub>
+</p>
+<p align="center">
+  <img src="images/04-personalization.jpg" width="31%" />
+  <img src="images/05-account.jpg" width="31%" />
+  <img src="images/06-player.jpg" width="31%" />
+</p>
+<p align="center">
+  <sub>个性化（背景图 + 模糊 / 遮罩） · 我的 · 音乐播放器</sub>
 </p>
 
 ## 自己编译
