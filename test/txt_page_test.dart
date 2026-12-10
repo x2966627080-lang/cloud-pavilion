@@ -104,7 +104,8 @@ void main() {
 
     // 点右侧翻页（页面宽度 30% 以外），翻 12 次应该已经跨过分段边界
     for (var i = 0; i < 12; i++) {
-      await tester.tapAt(const Offset(330, 600));
+      // 点正文右侧（不要点到页脚按钮，那会弹出设置面板）
+      await tester.tapAt(const Offset(330, 300));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 260));
     }

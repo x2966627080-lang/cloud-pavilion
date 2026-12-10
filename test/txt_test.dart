@@ -173,6 +173,62 @@ void main() {
     });
   });
 
+  group('朗读切块（整块合成用）', () {
+    test('按标点切，每块不超过上限', () {
+      final text = List.generate(
+        60,
+        (i) => '这是第 $i 句，用来测试朗读切块是不是按标点断开。',
+      ).join();
+      final chunks = TxtBook.speakChunks(text, 0, maxChars: 200);
+      expect(chunks.length, greaterThan(1));
+      for (final c in chunks) {
+        expect(c.text.length, lessThanOrEqualTo(200 + 20));
+        expect(c.text, isNotEmpty);
+      }
+      // 切点落在句号后
+      for (var i = 0; i < chunks.length - 1; i++) {
+        expect(chunks[i].text.endsWith('。'), isTrue);
+      }
+    });
+
+    test('块拼起来就是原文（忽略被裁掉的空白）', () {
+      final text = '第一句。第二句！第三句？\n第四句……第五句' * 20;
+      final chunks = TxtBook.speakChunks(text, 0, maxChars: 120);
+      final joined = chunks.map((e) => e.text).join();
+      expect(joined.replaceAll(RegExp(r'\s'), ''),
+          text.replaceAll(RegExp(r'\s'), ''));
+    });
+
+    test('offset 对得上（块首在原文里的位置）', () {
+      const text = '甲乙丙丁。戊己庚辛。壬癸。';
+      final chunks = TxtBook.speakChunks(text, 100, maxChars: 6);
+      for (final c in chunks) {
+        final local = c.offset - 100;
+        expect(text.substring(local, local + c.text.length), c.text);
+      }
+    });
+
+    test('第一块可以更短（点朗读先出声）', () {
+      final text = '甲' * 300;
+      final chunks = TxtBook.speakChunks(text, 0, maxChars: 200, firstMax: 50);
+      expect(chunks.first.text.length, lessThanOrEqualTo(50));
+      expect(chunks.length, greaterThan(1));
+    });
+
+    test('短文本就一块，空文本没有块', () {
+      expect(TxtBook.speakChunks('只有一句话。', 0).length, 1);
+      expect(TxtBook.speakChunks('   ', 0), isEmpty);
+      expect(TxtBook.speakChunks('', 0), isEmpty);
+    });
+
+    test('超长无标点也能切（不会卡在硬切上）', () {
+      final text = 'a' * 1000;
+      final chunks = TxtBook.speakChunks(text, 0, maxChars: 100);
+      expect(chunks.length, 10);
+      expect(chunks.map((e) => e.text).join(), text);
+    });
+  });
+
   group('逐句切分', () {
     test('按句号问号叹号换行切，偏移正确', () {
       const t = '第一句。第二句！第三句？\n第四句';

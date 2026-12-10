@@ -10,7 +10,7 @@ import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/txt/EdgeTts.dart';
 import 'package:cloudpavilion/txt/TtsSpeaker.dart';
 import 'package:cloudpavilion/txt/TxtBook.dart';
-import 'package:cloudpavilion/txt/TxtLoader.dart';
+import 'package:cloudpavilion/txt/BookLoader.dart';
 import 'package:cloudpavilion/txt/TxtStore.dart';
 import 'package:cloudpavilion/util/ErrorLog.dart';
 
@@ -117,9 +117,9 @@ class _TxtReaderPageState extends State<TxtReaderPage>
       _error = '';
     });
     try {
-      final doc = await TxtLoader.load(widget.item);
-      // 大文件在后台 isolate 里分章，避免点开先卡几百毫秒
-      final book = await TxtBook.parseAsync(widget.item.name, doc.text);
+      // 统一入口：TXT 走编码识别 + 分章，EPUB 走解包 + spine；
+      // 大文件都在后台 isolate 里做，点开不会先卡几百毫秒
+      final book = await BookLoader.load(widget.item);
       if (!mounted) return;
       final saved = await TxtStore.progress(widget.item.path);
       if (!mounted) return;
@@ -349,17 +349,16 @@ class _TxtReaderPageState extends State<TxtReaderPage>
     _seg = 0;
     _page = 0;
     _needsRelayout = false;
-    final want = atEnd && offset == 0
-        ? math.max(0, text.length - 1)
-        : offset;
+    final want = atEnd && offset == 0 ? math.max(0, text.length - 1) : offset;
     _pendingOffset = 0;
     if (_layout.isEmpty) {
       // 尺寸还没出来：等 LayoutBuilder 里排版时再定位
       _pendingOffset = want;
-    } else if (want > 0) {
-      _seekLocal(want);
     } else {
-      _layoutPages();
+      // 章文本换了，**必须重排当前段**：沿用上一章的分页结果会把这一章的
+      // 长段落整段塞进一页（渲染出来就是溢出 / 花屏）
+      _seg = want > 0 ? _segIndexOf(want) : 0;
+      _layoutPages(keepLocal: want > 0 ? want : null);
     }
     setState(() {});
     _saveProgress();
@@ -382,7 +381,9 @@ class _TxtReaderPageState extends State<TxtReaderPage>
   int get _globalOffset =>
       _chapterStart +
       _segStart +
-      (_pageStarts.isEmpty ? 0 : _pageStarts[_page.clamp(0, _pageStarts.length - 1)]);
+      (_pageStarts.isEmpty
+          ? 0
+          : _pageStarts[_page.clamp(0, _pageStarts.length - 1)]);
 
   void _saveProgress() {
     _saveTimer?.cancel();
@@ -553,12 +554,12 @@ class _TxtReaderPageState extends State<TxtReaderPage>
   // 朗读
   // ---------------------------------------------------------------------------
 
-  /// 从全书偏移 [global] 起切一批句子（最多约 [maxChars] 字）。
+  /// 从全书偏移 [global] 起切一批朗读块（每块约 400 字，合计最多 [maxChars] 字）。
   ///
-  /// 一次只切一批：整本切句要遍历几百万字符（点朗读直接卡死），
-  /// 整章切在「整本没分章」的书上同理。播完一批 [TtsSpeaker.onQueueEnd]
-  /// 会自动再切下一批，跨章也是连续的。
-  List<TxtSentence> _sentencesFrom(int global, {int maxChars = 4000}) {
+  /// 切块本身只是字符串扫描（几万字 ~ 毫秒级），贵的「合成」是懒做的：
+  /// 所以一次给 5 万字（约 120 块，够听好几个小时），中间不会因为续批
+  /// 而停一下；真的读完了再由 [TtsSpeaker.onQueueEnd] 切下一批。
+  List<TxtSentence> _sentencesFrom(int global, {int maxChars = 50000}) {
     final book = _book;
     if (book == null || book.text.isEmpty) return const <TxtSentence>[];
     final out = <TxtSentence>[];
@@ -570,34 +571,34 @@ class _TxtReaderPageState extends State<TxtReaderPage>
       final start = math.max(at, c.start);
       final end = math.min(c.end, start + budget);
       if (start >= end) break;
-      out.addAll(
-          TxtBook.splitSentences(book.text.substring(start, end), start));
+      // 按标点切成约 400 字一块：一整块一次合成，块内由服务端自然停顿，
+      // 块尾正好在标点上，换块听起来就是正常句间停顿
+      out.addAll(TxtBook.speakChunks(book.text.substring(start, end), start,
+          maxChars: 420, firstMax: 180));
       budget -= (end - start);
       at = end;
     }
     return out;
   }
 
-  /// 一批读完：接着切后面的（书读完了就不再续）
+  /// 一批读完：接着读后面的（书读完了就不再续）
   void _continueSpeaking() {
     final tts = _tts;
     final book = _book;
     if (tts == null || book == null || !_showTts) return;
     final last = tts.current;
-    final from = last == null
-        ? _globalOffset
-        : last.offset + last.text.length;
+    final from = last == null ? _globalOffset : last.offset + last.text.length;
     if (from >= book.text.length) return;
     final more = _sentencesFrom(from);
     if (more.isEmpty) return;
-    tts.append(more);
+    tts.start(more, 0);
   }
 
   Future<void> _toggleTts() async {
     final book = _book;
     if (book == null) return;
     if (_tts == null) {
-      _tts = TtsSpeaker(speed: 1.0);
+      _tts = TtsSpeaker(speed: _s.speed);
       _tts!.addListener(_onTtsChanged);
       _tts!.onQueueEnd = _continueSpeaking;
     }
@@ -698,7 +699,8 @@ class _TxtReaderPageState extends State<TxtReaderPage>
     if (mounted) setState(() {});
   }
 
-  void _openSettings() {    showModalBottomSheet<void>(
+  void _openSettings() {
+    showModalBottomSheet<void>(
       context: context,
       backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(
@@ -715,134 +717,159 @@ class _TxtReaderPageState extends State<TxtReaderPage>
           }
 
           return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('阅读设置',
-                      style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.ink)),
-                  const SizedBox(height: 14),
-                  Row(
-                    children: [
-                      SizedBox(
-                        width: 52,
-                        child: Text('字号',
-                            style: TextStyle(
-                                fontSize: 12.5, color: AppColors.ink2)),
-                      ),
-                      Expanded(
-                        child: Slider(
-                          value: _s.fontSize,
-                          min: 16,
-                          max: 30,
-                          divisions: 14,
-                          label: _s.fontSize.toStringAsFixed(0),
-                          onChanged: (v) => apply(() => _s.fontSize = v),
+            // 小屏 / 横屏时面板会放不下，能滚比溢出好
+            child: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('阅读设置',
+                        style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.ink)),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 52,
+                          child: Text('字号',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: AppColors.ink2)),
                         ),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: [
-                      SizedBox(
-                        width: 52,
-                        child: Text('行距',
-                            style: TextStyle(
-                                fontSize: 12.5, color: AppColors.ink2)),
-                      ),
-                      Expanded(
-                        child: Slider(
-                          value: _s.lineHeight,
-                          min: 1.2,
-                          max: 2.2,
-                          divisions: 10,
-                          label: _s.lineHeight.toStringAsFixed(1),
-                          onChanged: (v) => apply(() => _s.lineHeight = v),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      SizedBox(
-                        width: 52,
-                        child: Text('背景',
-                            style: TextStyle(
-                                fontSize: 12.5, color: AppColors.ink2)),
-                      ),
-                      for (var i = 0; i < _skins.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 10),
-                          child: GestureDetector(
-                            onTap: () => apply(() {
-                              _s.theme = i;
-                              _skin = _skins[i];
-                            }),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 14, vertical: 7),
-                              decoration: BoxDecoration(
-                                color: _skins[i].bg,
-                                borderRadius: BorderRadius.circular(9),
-                                border: Border.all(
-                                  color: _s.theme == i
-                                      ? AppColors.primary
-                                      : AppColors.line,
-                                  width: _s.theme == i ? 1.6 : 1,
-                                ),
-                              ),
-                              child: Text(_skins[i].name,
-                                  style: TextStyle(
-                                      fontSize: 12, color: _skins[i].ink)),
-                            ),
+                        Expanded(
+                          child: Slider(
+                            value: _s.fontSize,
+                            min: 16,
+                            max: 30,
+                            divisions: 14,
+                            label: _s.fontSize.toStringAsFixed(0),
+                            onChanged: (v) => apply(() => _s.fontSize = v),
                           ),
                         ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  Divider(color: AppColors.line),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    leading: Icon(Icons.record_voice_over_outlined,
-                        size: 18, color: AppColors.ink2),
-                    title: Text('朗读音源',
-                        style: TextStyle(
-                            fontSize: 13, color: AppColors.ink)),
-                    subtitle: Text(EdgeTts.voiceLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: 11, color: AppColors.ink3)),
-                    trailing: Icon(Icons.chevron_right,
-                        size: 18, color: AppColors.ink3),
-                    onTap: () async {
-                      await _editCustomTts();
-                      if (ctx.mounted) setSheet(() {});
-                    },
-                  ),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    leading: Icon(Icons.cleaning_services_outlined,
-                        size: 18, color: AppColors.ink2),
-                    title: Text('清理朗读缓存',
-                        style: TextStyle(
-                            fontSize: 13, color: AppColors.ink)),
-                    onTap: () async {
-                      await EdgeTts.clearCache();
-                      if (!ctx.mounted) return;
-                      ScaffoldMessenger.of(ctx)
-                          .showSnackBar(appSnack('已清理朗读缓存'));
-                    },
-                  ),
-                ],
+                      ],
+                    ),
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 52,
+                          child: Text('行距',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: AppColors.ink2)),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: _s.lineHeight,
+                            min: 1.2,
+                            max: 2.2,
+                            divisions: 10,
+                            label: _s.lineHeight.toStringAsFixed(1),
+                            onChanged: (v) => apply(() => _s.lineHeight = v),
+                          ),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 52,
+                          child: Text('语速',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: AppColors.ink2)),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: _s.speed,
+                            min: 0.6,
+                            max: 2.0,
+                            divisions: 14,
+                            label: '${_s.speed.toStringAsFixed(1)}x',
+                            onChanged: (v) => apply(() {
+                              _s.speed = v;
+                              // 合成速率变了：正在读就按新速度重合成当前段
+                              if (_showTts) _tts?.setSpeed(v);
+                            }),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 52,
+                          child: Text('背景',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: AppColors.ink2)),
+                        ),
+                        for (var i = 0; i < _skins.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 10),
+                            child: GestureDetector(
+                              onTap: () => apply(() {
+                                _s.theme = i;
+                                _skin = _skins[i];
+                              }),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 14, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: _skins[i].bg,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: _s.theme == i
+                                        ? AppColors.primary
+                                        : AppColors.line,
+                                    width: _s.theme == i ? 1.6 : 1,
+                                  ),
+                                ),
+                                child: Text(_skins[i].name,
+                                    style: TextStyle(
+                                        fontSize: 12, color: _skins[i].ink)),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Divider(color: AppColors.line),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: Icon(Icons.record_voice_over_outlined,
+                          size: 18, color: AppColors.ink2),
+                      title: Text('朗读音源',
+                          style: TextStyle(fontSize: 13, color: AppColors.ink)),
+                      subtitle: Text(EdgeTts.voiceLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              TextStyle(fontSize: 11, color: AppColors.ink3)),
+                      trailing: Icon(Icons.chevron_right,
+                          size: 18, color: AppColors.ink3),
+                      onTap: () async {
+                        await _editCustomTts();
+                        if (ctx.mounted) setSheet(() {});
+                      },
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: Icon(Icons.cleaning_services_outlined,
+                          size: 18, color: AppColors.ink2),
+                      title: Text('清理朗读缓存',
+                          style: TextStyle(fontSize: 13, color: AppColors.ink)),
+                      onTap: () async {
+                        await EdgeTts.clearCache();
+                        if (!ctx.mounted) return;
+                        ScaffoldMessenger.of(ctx)
+                            .showSnackBar(appSnack('已清理朗读缓存'));
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
           );
@@ -1086,8 +1113,8 @@ class _TxtReaderPageState extends State<TxtReaderPage>
             ),
           ),
           IconButton(
-            icon:
-                Icon(Icons.stop_circle_outlined, size: 22, color: AppColors.ink3),
+            icon: Icon(Icons.stop_circle_outlined,
+                size: 22, color: AppColors.ink3),
             onPressed: _stopTts,
           ),
         ],

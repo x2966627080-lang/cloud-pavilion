@@ -53,6 +53,15 @@ class TxtBook {
     return s;
   }
 
+  /// 直接给章节表（EPUB 这种自带目录的格式用）
+  factory TxtBook.fromChapters(
+      String name, String text, List<TxtChapter> chapters) {
+    if (chapters.isEmpty) {
+      return TxtBook(name, text, [TxtChapter(name, 0, text.length)]);
+    }
+    return TxtBook(name, text, chapters);
+  }
+
   static TxtBook parse(String name, String raw) {
     final text = normalize(raw);
     final scan = _scanChapters(text);
@@ -107,7 +116,8 @@ class TxtBook {
     return TxtBook(name, text, chapters);
   }
 
-  static String _cleanTitle(String t) => t.replaceAll(RegExp(r'\s+'), ' ').trim();
+  static String _cleanTitle(String t) =>
+      t.replaceAll(RegExp(r'\s+'), ' ').trim();
 
   int get chapterCount => chapters.length;
 
@@ -137,6 +147,63 @@ class TxtBook {
   /// 做 TextPainter 二分排版，就是上万次全量布局 —— 打开阅读器直接卡死。
   static List<int> segmentStarts(String text, {int size = 1800}) =>
       TxtChunker.cutStarts(text, size: size);
+
+  /// 朗读切块：按标点把文本切成「一整块一次合成」的片段
+  ///
+  /// 逐句合成的问题是每句都要一次 WebSocket 往返：句与句之间会有明显空白。
+  /// 这里把一段话（约 [maxChars] 字）作为一次请求，块内句子之间由微软自己
+  /// 处理停顿，块尾又正好落在标点上 —— 换块时听起来就是正常的句间停顿。
+  /// [firstMax] 只作用于第一块：点朗读后先出一小段声音，别让人等太久。
+  static List<TxtSentence> speakChunks(
+    String s,
+    int baseOffset, {
+    int maxChars = 420,
+    int? firstMax,
+  }) {
+    final out = <TxtSentence>[];
+    if (s.isEmpty) return out;
+    final n = s.length;
+    var i = 0;
+    while (i < n) {
+      // 跳过块首空白
+      while (i < n && _isSpace(s[i])) {
+        i++;
+      }
+      if (i >= n) break;
+      final start = i;
+      final limit =
+          out.isEmpty && firstMax != null && firstMax > 0 ? firstMax : maxChars;
+      if (start + limit >= n) {
+        final t = s.substring(start).trim();
+        if (t.isNotEmpty) out.add(TxtSentence(baseOffset + start, t));
+        break;
+      }
+      // 在右半段里往回找最近的「句子结束」，找不到就硬切
+      final hard = start + limit;
+      final floor = start + limit ~/ 2;
+      var cut = hard;
+      for (var j = hard; j > floor; j--) {
+        final c = s[j - 1];
+        if (c == '\n' ||
+            c == '。' ||
+            c == '！' ||
+            c == '？' ||
+            c == '…' ||
+            c == '”' ||
+            c == '.') {
+          cut = j;
+          break;
+        }
+      }
+      final t = s.substring(start, cut).trim();
+      if (t.isNotEmpty) out.add(TxtSentence(baseOffset + start, t));
+      i = cut;
+    }
+    return out;
+  }
+
+  static bool _isSpace(String c) =>
+      c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\u3000';
 
   /// 把一章切成句子（。！？…结尾 + 换行），用于逐句朗读
   static List<TxtSentence> splitSentences(String s, int baseOffset,

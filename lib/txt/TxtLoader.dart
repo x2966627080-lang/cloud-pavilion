@@ -26,6 +26,12 @@ class TxtLoader {
   static Future<TxtText> load(FileItemModel item) async {
     final override = loadOverride;
     if (override != null) return override(item);
+    final bytes = await loadBytes(item);
+    return TxtCodec.decode(bytes);
+  }
+
+  /// 只取原始字节（EPUB 这类自带格式的文件自己解析）
+  static Future<Uint8List> loadBytes(FileItemModel item) async {
     if (item.size > maxBytes) {
       throw Exception('文件太大（${(item.size / 1024 / 1024).toStringAsFixed(0)}MB），'
           '建议先下载到本地再看');
@@ -37,7 +43,7 @@ class TxtLoader {
     );
     final bytes = Uint8List.fromList(resp.data ?? const <int>[]);
     if (bytes.isEmpty) throw Exception('文件是空的');
-    return TxtCodec.decode(bytes);
+    return bytes;
   }
 
   /// 保存（整文件替换）

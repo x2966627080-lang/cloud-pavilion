@@ -371,7 +371,11 @@ bool isPlainTextName(String name) {
       ext == 'markdown' ||
       ext == 'log' ||
       ext == 'lrc' ||
-      ext == 'srt';
+      ext == 'srt' ||
+      // 电子书：整本都在服务端转不出封面，白等一轮
+      ext == 'epub' ||
+      ext == 'mobi' ||
+      ext == 'azw3';
 }
 
 /// 这个文件是否值得尝试缩略图（判不准就试，由服务端决定）

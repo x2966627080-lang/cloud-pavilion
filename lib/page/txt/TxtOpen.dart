@@ -5,6 +5,7 @@ import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/page/txt/TxtEditorPage.dart';
 import 'package:cloudpavilion/page/txt/TxtReaderPage.dart';
+import 'package:cloudpavilion/txt/BookLoader.dart';
 import 'package:cloudpavilion/txt/TxtStore.dart';
 
 /// TXT 文件的统一入口：先问“怎么打开”，再进对应页面。
@@ -16,14 +17,23 @@ import 'package:cloudpavilion/txt/TxtStore.dart';
 class TxtOpen {
   TxtOpen._();
 
-  static bool isTxt(FileItemModel f) {
-    if (f.isDir) return false;
-    final n = f.name.toLowerCase();
-    return n.endsWith('.txt');
-  }
+  /// 能进这套「编辑 / 阅读」流程的文件（TXT + EPUB）
+  static bool isTxt(FileItemModel f) => BookLoader.isReadable(f);
+
+  static bool isEpub(FileItemModel f) => BookLoader.isEpub(f);
 
   /// 返回 true 表示文件可能被改过，调用方应刷新列表
   static Future<bool> open(BuildContext context, FileItemModel item) async {
+    // EPUB 是打包好的电子书，没有「编辑原文」这回事，直接进阅读器
+    if (isEpub(item)) {
+      await TxtStore.setLastMode(item.path, 'read');
+      if (!context.mounted) return false;
+      await Navigator.push<void>(
+        context,
+        MaterialPageRoute(builder: (_) => TxtReaderPage(item: item)),
+      );
+      return false;
+    }
     final mode = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.transparent,

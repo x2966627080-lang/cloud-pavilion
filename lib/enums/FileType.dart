@@ -78,6 +78,8 @@ enum FileType {
   static const _docSuffixes = {
     'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'csv',
     'json', 'html', 'htm', 'xml', 'js', 'ts', 'css', 'log',
+    // 电子书：和 TXT 一样归到「文档」，图标也按文档显示
+    'epub', 'mobi', 'azw3',
   };
   static const _archiveSuffixes = {
     'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso',

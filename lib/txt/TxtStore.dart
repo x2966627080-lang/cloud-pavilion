@@ -13,13 +13,18 @@ class TxtSettings {
   /// 0 纸白 / 1 米黄 / 2 夜间
   int theme = 1;
 
+  /// 朗读语速（0.6~2.0，1.0 为原速）。这里影响合成时的 rate，不是播放器拉伸，
+  /// 所以改变后音色不会发闷。
+  double speed = 1.0;
+
   Map<String, dynamic> toJson() =>
-      {'fontSize': fontSize, 'lineHeight': lineHeight, 'theme': theme};
+      {'fontSize': fontSize, 'lineHeight': lineHeight, 'theme': theme, 'speed': speed};
 
   static TxtSettings fromJson(Map<String, dynamic> m) => TxtSettings()
     ..fontSize = (m['fontSize'] as num?)?.toDouble() ?? 20
     ..lineHeight = (m['lineHeight'] as num?)?.toDouble() ?? 1.65
-    ..theme = (m['theme'] as num?)?.toInt() ?? 1;
+    ..theme = (m['theme'] as num?)?.toInt() ?? 1
+    ..speed = ((m['speed'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 3.0);
 }
 
 /// 阅读进度
