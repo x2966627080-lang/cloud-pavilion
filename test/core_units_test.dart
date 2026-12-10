@@ -485,6 +485,17 @@ void main() {
       expect(page.hiddenEmpty, 1);
     });
 
+    test('接口没返回 size 时一律显示（不能把整页当成空文件清掉）', () {
+      final page = FileListPage.fromData({
+        'files': [
+          {'type': 0, 'name': 'a.jpg', 'path': 'cloudreve://my/a.jpg'},
+          {'type': 0, 'name': 'b.mp4', 'path': 'cloudreve://my/b.mp4'},
+        ],
+      });
+      expect(page.items.length, 2);
+      expect(page.hiddenEmpty, 0);
+    });
+
     test('打开「显示全部」后 0 字节文件也返回', () {
       final page = FileListPage.fromData({
         'files': [

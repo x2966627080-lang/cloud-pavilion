@@ -63,8 +63,9 @@ class FileListPage {
     var hidden = 0;
     final items = <FileItemModel>[];
     for (final f in all) {
-      // 目录永远保留；文件里 0 字节的当作「还没上传完」
-      if (hide && !f.isDir && f.size <= 0) {
+      // 目录永远保留；服务端明确给出 0 字节的才当作「还没上传完」。
+      // 接口根本没返回 size 时不做判断（否则搜索页会被整页清空）
+      if (hide && !f.isDir && f.sizeKnown && f.size <= 0) {
         hidden++;
         continue;
       }

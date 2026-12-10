@@ -55,7 +55,13 @@ class FolderPreviewService {
 
   static Future<List<FileItemModel>> _defaultLister(String folderUri) async {
     final data = await FileApi.listFiles(folderUri, pageSize: 24);
-    return FileListPage.fromData(data).items.where((e) => !e.isDir).toList();
+    // 预览不做「0 字节」过滤：这里只挑能出图的文件，上传中的占位记录
+    // 本来就没有缩略图，多筛一遍反而可能把正在生成预览的图筛掉
+    return FileListPage.fromData(data, hideEmpty: false)
+        .items
+        .where((e) => !e.isDir)
+        .toList();
+
   }
 
   ValueListenable<ThumbState> watch(String uri) => _entry(uri).state;

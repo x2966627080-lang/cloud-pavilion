@@ -23,6 +23,9 @@ class _Skin {
   final String name;
 }
 
+/// 朗读高亮色：纸白 / 米黄 / 夜间三种底色下都够醒目
+const Color _kTtsMark = Color(0xFFFF4D4F);
+
 const List<_Skin> _skins = [
   _Skin(Color(0xFFFDFCF9), Color(0xFF1C1B19), Color(0xFF8A867C), '纸白'),
   _Skin(Color(0xFFF4EBD6), Color(0xFF4A3B2A), Color(0xFF9C8B72), '米黄'),
@@ -480,7 +483,21 @@ class _TxtReaderPageState extends State<TxtReaderPage>
     }
     final ok = _step(dir);
     setState(() {});
-    if (ok) _saveProgress();
+    if (!ok) return;
+    _saveProgress();
+    _speakFromCurrentPage();
+  }
+
+  /// 手动翻页后：正在朗读的话，从**新这一页的开头**重新读
+  ///
+  /// 不这么做的话，翻到别的地方声音还在念原来的段落，文字和声音完全对不上。
+  void _speakFromCurrentPage() {
+    final tts = _tts;
+    if (tts == null || !_showTts) return;
+    if (!tts.playing && !tts.busy) return;
+    final chunks = _sentencesFrom(_globalOffset);
+    if (chunks.isEmpty) return;
+    tts.start(chunks, 0);
   }
 
   Future<void> _animateTo(double to) async {
@@ -941,12 +958,57 @@ class _TxtReaderPageState extends State<TxtReaderPage>
     );
   }
 
-  Widget _pageContent(String text) {
+  /// 当前朗读块落在本页的那一段（相对本页的 起 / 止）
+  (int, int)? _highlightInPage() {
+    if (!_showTts) return null;
+    final seg = _tts?.current;
+    if (seg == null) return null;
+    final page = _currentText;
+    if (page.isEmpty) return null;
+    final pageStart = _globalOffset;
+    final pageEnd = pageStart + page.length;
+    final a = math.max(seg.offset, pageStart);
+    final b = math.min(seg.offset + seg.text.length, pageEnd);
+    if (a >= b) return null;
+    final from = a - pageStart;
+    final to = b - pageStart;
+    if (from < 0 || to > page.length || from >= to) return null;
+    return (from, to);
+  }
+
+  Widget _pageContent(String text, {bool highlight = false}) {
+    Widget body = Text(text, style: _textStyle);
+    if (highlight) {
+      final hl = _highlightInPage();
+      if (hl != null) {
+        final from = hl.$1;
+        final to = hl.$2;
+        body = Text.rich(
+          TextSpan(
+            style: _textStyle,
+            children: <InlineSpan>[
+              if (from > 0) TextSpan(text: text.substring(0, from)),
+              TextSpan(
+                text: text.substring(from, to),
+                // 红色下划线：正在读的这一段
+                style: const TextStyle(
+                  color: _kTtsMark,
+                  decoration: TextDecoration.underline,
+                  decorationColor: _kTtsMark,
+                  decorationThickness: 2,
+                ),
+              ),
+              if (to < text.length) TextSpan(text: text.substring(to)),
+            ],
+          ),
+        );
+      }
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: _hPad, vertical: _vPad),
       child: Align(
         alignment: Alignment.topLeft,
-        child: Text(text, style: _textStyle),
+        child: body,
       ),
     );
   }
@@ -1013,7 +1075,7 @@ class _TxtReaderPageState extends State<TxtReaderPage>
                   offset: Offset(_dx.value, 0),
                   child: child,
                 ),
-                child: _pageContent(_currentText),
+                child: _pageContent(_currentText, highlight: true),
               ),
             ),
           ],
