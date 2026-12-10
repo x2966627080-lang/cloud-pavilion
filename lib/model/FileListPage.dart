@@ -1,3 +1,5 @@
+import 'package:cloudpavilion/config/AppPrefs.dart';
+
 import 'FileItemModel.dart';
 
 /// 一页文件列表 + 下一页游标
@@ -22,11 +24,19 @@ class FileListPage {
   /// 累计已加载条数（含本页，回退判断用）
   final int loaded;
 
+  /// 本页被隐藏的 0 字节条目数
+  ///
+  /// 别人正在上传、还没写完的文件，在目录里就是一条 `size = 0` 的记录：
+  /// 显示出来是一个没有大小的空文件，下载下来是 0B 的坏文件。这里默认
+  /// 隐藏，等上传写完（大小不为 0）再显示。
+  final int hiddenEmpty;
+
   const FileListPage({
     required this.items,
     this.nextToken = '',
     this.totalItems = 0,
     this.loaded = 0,
+    this.hiddenEmpty = 0,
   });
 
   /// 是否还有下一页
@@ -38,15 +48,28 @@ class FileListPage {
   /// 解析接口返回的 `data`（含 files / pagination）
   ///
   /// [loadedBefore] 为本次加载前已累计的条数，用于 offset 分页回退判断。
+  /// [hideEmpty] 为 true 时隐藏 0 字节文件（见 [hiddenEmpty]）。
   factory FileListPage.fromData(Map<String, dynamic> data,
-      {int loadedBefore = 0}) {
+      {int loadedBefore = 0, bool? hideEmpty}) {
+    final hide = hideEmpty ?? !AppPrefs.showEmptyFiles;
     final files = data['files'];
-    final items = files is List
+    final all = files is List
         ? files
             .whereType<Map<String, dynamic>>()
             .map(FileItemModel.fromJson)
             .toList()
         : <FileItemModel>[];
+
+    var hidden = 0;
+    final items = <FileItemModel>[];
+    for (final f in all) {
+      // 目录永远保留；文件里 0 字节的当作「还没上传完」
+      if (hide && !f.isDir && f.size <= 0) {
+        hidden++;
+        continue;
+      }
+      items.add(f);
+    }
 
     var nextToken = '';
     var totalItems = 0;
@@ -59,7 +82,8 @@ class FileListPage {
       items: items,
       nextToken: nextToken,
       totalItems: totalItems,
-      loaded: loadedBefore + items.length,
+      loaded: loadedBefore + all.length,
+      hiddenEmpty: hidden,
     );
   }
 }

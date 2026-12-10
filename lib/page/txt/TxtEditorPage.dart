@@ -7,6 +7,7 @@ import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
+import 'package:cloudpavilion/txt/TxtChunker.dart';
 import 'package:cloudpavilion/txt/TxtCodec.dart';
 import 'package:cloudpavilion/txt/TxtLoader.dart';
 import 'package:cloudpavilion/txt/TxtStore.dart';
@@ -20,7 +21,9 @@ import 'package:cloudpavilion/util/ErrorLog.dart';
 /// 2. **云端同步**：改动停下来 1.2 秒后整文件上传到网盘。失败不丢内容，
 ///    草稿还在，5 秒后自动重试，同时底部会提示「同步失败」。
 ///
-/// 关掉页面 / 切后台时会把两层都立刻刷一次（不等 debounce）。
+/// 编辑是**分块**的：只有当前 6000 字进 TextField，其余留在内存里。
+/// 一次性把几 MB 文本塞进一个 TextField，Flutter 的文本布局会把 UI 线程
+/// 堵死（打开就卡、返回键都按不动），所以必须切块。
 class TxtEditorPage extends StatefulWidget {
   const TxtEditorPage({super.key, required this.item});
 
@@ -44,8 +47,14 @@ class _TxtEditorPageState extends State<TxtEditorPage>
   DateTime? _savedAt;
   String? _saveError;
 
-  int _chars = 0;
-  double _fontSize = 16;
+  int _fontSize = 16;
+
+  /// 全文被切成若干块；[TextField] 只装 [_at] 这块
+  List<String> _chunks = <String>[''];
+
+  /// 除当前块以外的总字数（省得每次 join 全文）
+  int _lenOthers = 0;
+  int _at = 0;
 
   Timer? _draftTimer;
   Timer? _netTimer;
@@ -55,9 +64,18 @@ class _TxtEditorPageState extends State<TxtEditorPage>
   bool _leaving = false;
   bool _disposed = false;
   bool _suspend = false;
-  String _lastText = '';
 
   String get _path => widget.item.path;
+
+  int get _totalChars => _lenOthers + _c.text.length;
+
+  /// 全文（保存 / 复制时拼一次）
+  String get _fullText {
+    if (_chunks.length == 1) return _chunks[0];
+    final copy = List<String>.of(_chunks);
+    copy[_at] = _c.text;
+    return copy.join();
+  }
 
   @override
   void initState() {
@@ -72,7 +90,7 @@ class _TxtEditorPageState extends State<TxtEditorPage>
     WidgetsBinding.instance.removeObserver(this);
     // 最后一道保险：临死前把内容同时写进草稿和云端（都不 await，
     // 但草稿是同步取的文本，写入是正常的异步 IO，进程还没被杀就能落盘）
-    final text = _c.text;
+    final text = _fullText;
     final dirty = _serverDirty;
     TxtDraftStore.write(_path, text).catchError((Object _) {});
     if (dirty) {
@@ -146,26 +164,79 @@ class _TxtEditorPageState extends State<TxtEditorPage>
     }
 
     if (!mounted) return;
+    final chunks = TxtChunker.split(text);
     _suspend = true;
-    _c.text = text;
-    _c.selection = TextSelection.collapsed(offset: text.length);
-    _lastText = text;
+    _chunks = chunks;
+    _at = 0;
+    _lenOthers = text.length - chunks[0].length;
+    _c.text = chunks[0];
+    _c.selection = TextSelection.collapsed(offset: chunks[0].length);
     _suspend = false;
     setState(() {
       _loading = false;
       _encoding = doc?.encoding ?? '';
       _loadError = doc == null ? (err ?? '读取失败') : null;
       _note = note;
-      _chars = text.length;
     });
+  }
+
+  // ---------- 块切换 ----------
+
+  void _syncCurrentChunk() {
+    if (_at >= 0 && _at < _chunks.length) _chunks[_at] = _c.text;
+  }
+
+  void _goChunk(int i) {
+    if (i < 0 || i >= _chunks.length || i == _at) return;
+    _syncCurrentChunk();
+    final len = _chunks[i].length;
+    _lenOthers = _totalChars - len;
+    _at = i;
+    _suspend = true;
+    _c.text = _chunks[i];
+    _c.selection = TextSelection.collapsed(offset: _chunks[i].length);
+    _suspend = false;
+    setState(() {});
+    // 换块等于一次内容改动，立刻写草稿（防止切块后直接被杀）
+    _draftTimer?.cancel();
+    _draftTimer = Timer(const Duration(milliseconds: 100), _writeDraft);
+  }
+
+  void _pickChunk() {
+    final controller =
+        TextEditingController(text: '${_at + 1}');
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('跳到第几段'),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(hintText: '1 ~ ${_chunks.length}'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () {
+              final n = int.tryParse(controller.text.trim());
+              Navigator.pop(ctx);
+              if (n != null) _goChunk((n - 1).clamp(0, _chunks.length - 1));
+            },
+            child: const Text('跳转'),
+          ),
+        ],
+      ),
+    );
   }
 
   // ---------- 改动 ----------
 
   void _onChanged() {
     if (_suspend) return;
-    if (_c.text == _lastText) return; // 只是光标移动 / 选中，不算修改
-    _lastText = _c.text;
+    _syncCurrentChunk();
     _serverDirty = true;
     _draftTimer?.cancel();
     _draftTimer = Timer(const Duration(milliseconds: 100), _writeDraft);
@@ -173,14 +244,14 @@ class _TxtEditorPageState extends State<TxtEditorPage>
     // 状态栏（字数 / 保存中）节流刷新，别每敲一个字重建整页
     if (_tickTimer == null || !_tickTimer!.isActive) {
       _tickTimer = Timer(const Duration(milliseconds: 350), () {
-        if (mounted) setState(() => _chars = _c.text.length);
+        if (mounted) setState(() {});
       });
     }
   }
 
   Future<void> _writeDraft() async {
     try {
-      await TxtDraftStore.write(_path, _c.text);
+      await TxtDraftStore.write(_path, _fullText);
     } catch (_) {}
   }
 
@@ -192,13 +263,14 @@ class _TxtEditorPageState extends State<TxtEditorPage>
   Future<void> _saveServer() async {
     if (_saving || !_serverDirty || _disposed) return;
     _saving = true;
-    final text = _c.text;
+    _syncCurrentChunk();
+    final text = _fullText;
     if (mounted) setState(() {});
     try {
       await TxtLoader.save(_path, text);
       _savedAt = DateTime.now();
       _saveError = null;
-      _serverDirty = !_disposed && _c.text != text; // 保存期间又改了
+      _serverDirty = !_disposed && _fullText != text; // 保存期间又改了
       if (!_serverDirty) await TxtDraftStore.clear(_path);
     } catch (e) {
       _saveError = '同步失败（内容已存在本地草稿，会自动重试）';
@@ -298,6 +370,7 @@ class _TxtEditorPageState extends State<TxtEditorPage>
                 : Column(
                     children: [
                       if (_note != null) _noticeBar(_note!),
+                      if (_chunks.length > 1) _chunkBar(),
                       Expanded(child: _editor()),
                       _footer(),
                     ],
@@ -316,6 +389,42 @@ class _TxtEditorPageState extends State<TxtEditorPage>
     return '已保存 ${_hhmmss(t)}';
   }
 
+  /// 分块导航（大文件才有）
+  Widget _chunkBar() {
+    return Container(
+      color: AppColors.surface,
+      padding: const EdgeInsets.fromLTRB(8, 0, 8, 0),
+      child: Row(
+        children: [
+          IconButton(
+            iconSize: 20,
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.chevron_left, color: AppColors.ink2),
+            onPressed: _at > 0 ? () => _goChunk(_at - 1) : null,
+          ),
+          Expanded(
+            child: GestureDetector(
+              onTap: _pickChunk,
+              behavior: HitTestBehavior.opaque,
+              child: Text(
+                '第 ${_at + 1} / ${_chunks.length} 段 · 本段 ${_c.text.length} 字',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 11.5, color: AppColors.ink3),
+              ),
+            ),
+          ),
+          IconButton(
+            iconSize: 20,
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.chevron_right, color: AppColors.ink2),
+            onPressed:
+                _at < _chunks.length - 1 ? () => _goChunk(_at + 1) : null,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _editor() {
     return Container(
       color: AppColors.bg,
@@ -327,7 +436,7 @@ class _TxtEditorPageState extends State<TxtEditorPage>
         textAlignVertical: TextAlignVertical.top,
         keyboardType: TextInputType.multiline,
         style: TextStyle(
-          fontSize: _fontSize,
+          fontSize: _fontSize.toDouble(),
           height: 1.6,
           color: AppColors.ink,
         ),
@@ -347,7 +456,7 @@ class _TxtEditorPageState extends State<TxtEditorPage>
       color: AppColors.surface,
       child: Row(
         children: [
-          Text('$_chars 字',
+          Text('$_totalChars 字',
               style: TextStyle(fontSize: 11, color: AppColors.ink3)),
           const SizedBox(width: 12),
           if (_encoding.isNotEmpty)
@@ -357,9 +466,8 @@ class _TxtEditorPageState extends State<TxtEditorPage>
                 color: AppColors.primarySoft,
                 borderRadius: BorderRadius.circular(4),
               ),
-              child: Text(_encoding,
-                  style: TextStyle(
-                      fontSize: 10, color: AppColors.primary)),
+              child:
+                  Text(_encoding, style: TextStyle(fontSize: 10, color: AppColors.primary)),
             ),
           const Spacer(),
           Text('自动保存已开启',
@@ -428,10 +536,11 @@ class _TxtEditorPageState extends State<TxtEditorPage>
         _pickFontSize();
         break;
       case 'copy':
-        await Clipboard.setData(ClipboardData(text: _c.text));
+        final text = _fullText;
+        await Clipboard.setData(ClipboardData(text: text));
         if (!mounted) return;
         ScaffoldMessenger.of(context)
-            .showSnackBar(appSnack('已复制 ${_c.text.length} 字'));
+            .showSnackBar(appSnack('已复制 ${text.length} 字'));
         break;
       case 'draft':
         await TxtDraftStore.clear(_path);
@@ -456,18 +565,18 @@ class _TxtEditorPageState extends State<TxtEditorPage>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('字号 ${_fontSize.toStringAsFixed(0)}',
+                Text('字号 $_fontSize',
                     style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
                         color: AppColors.ink)),
                 Slider(
-                  value: _fontSize,
+                  value: _fontSize.toDouble(),
                   min: 12,
                   max: 26,
                   divisions: 14,
                   onChanged: (v) {
-                    setSheet(() => _fontSize = v);
+                    setSheet(() => _fontSize = v.round());
                     setState(() {});
                   },
                 ),
@@ -484,6 +593,5 @@ class _TxtEditorPageState extends State<TxtEditorPage>
       '${t.minute.toString().padLeft(2, '0')}:'
       '${t.second.toString().padLeft(2, '0')}';
 
-  static String _fmt(DateTime t) =>
-      '${t.month}-${t.day} ${_hhmmss(t)}';
+  static String _fmt(DateTime t) => '${t.month}-${t.day} ${_hhmmss(t)}';
 }

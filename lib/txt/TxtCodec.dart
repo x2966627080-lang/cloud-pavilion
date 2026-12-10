@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart' show rootBundle;
@@ -44,7 +45,19 @@ class TxtCodec {
     return t;
   }
 
+  /// 超过这个大小就丢到后台 isolate 解码（几 MB 的 GBK 逐字节解码在主线程
+  /// 要几百毫秒，点开文件先卡一下就是这个原因）
+  static const int _inlineLimit = 256 * 1024;
+
   static Future<TxtText> decode(Uint8List bytes) async {
+    if (bytes.isEmpty) return const TxtText('', 'UTF-8');
+    final table = await _gbkTable();
+    if (bytes.length <= _inlineLimit) return _decodeSync(bytes, table);
+    return Isolate.run(() => _decodeSync(bytes, table));
+  }
+
+  /// 同步解码（纯函数，可在后台 isolate 里跑）
+  static TxtText _decodeSync(Uint8List bytes, Uint16List table) {
     if (bytes.isEmpty) return const TxtText('', 'UTF-8');
 
     // 1) BOM
@@ -73,7 +86,6 @@ class TxtCodec {
 
     // 3) GBK
     try {
-      final table = await _gbkTable();
       final decoded = _gbkDecode(bytes, table);
       if (decoded != null) return TxtText(decoded, 'GBK');
     } catch (_) {}

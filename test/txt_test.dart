@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:cloudpavilion/txt/TxtBook.dart';
+import 'package:cloudpavilion/txt/TxtChunker.dart';
 import 'package:cloudpavilion/txt/TxtCodec.dart';
 
 Uint16List loadGbk() {
@@ -94,6 +95,81 @@ void main() {
       // 引号里那句不是整行、也没匹配格式，所以只有两个标题命中
       expect(b.chapterCount, 2);
       expect(b.chapters[0].title, '第二章 新开始');
+    });
+  });
+
+
+  group('分块（编辑器用）', () {
+    test('小块不分', () {
+      expect(TxtChunker.split('abc', size: 100), ['abc']);
+    });
+
+    test('按换行切，且拼回去等于原文', () {
+      final text = List.generate(50, (i) => '第 $i 行内容').join('\n');
+      final chunks = TxtChunker.split(text, size: 60);
+      expect(chunks.length, greaterThan(1));
+      expect(chunks.join(), text);
+      for (final c in chunks) {
+        expect(c.length, lessThanOrEqualTo(60));
+      }
+    });
+
+    test('超长单行也不会切出空块', () {
+      final text = 'a' * 500;
+      final chunks = TxtChunker.split(text, size: 100);
+      expect(chunks.join(), text);
+      for (final c in chunks) {
+        expect(c, isNotEmpty);
+        expect(c.length, lessThanOrEqualTo(100));
+      }
+    });
+
+    test('不切断 emoji / 生僻字的代理对', () {
+      // 😀 是代理对；每 2 个字符切一刀必然落在它中间
+      final text = '😀' * 9;
+      final chunks = TxtChunker.split(text, size: 3);
+      expect(chunks.join(), text);
+      for (final c in chunks) {
+        // 每个块自身必须是合法 UTF-16（没有孤立代理码元）
+        for (var i = 0; i < c.length; i++) {
+          final u = c.codeUnitAt(i);
+          final isHigh = u >= 0xD800 && u <= 0xDBFF;
+          final isLow = u >= 0xDC00 && u <= 0xDFFF;
+          if (isHigh) {
+            expect(i + 1 < c.length, isTrue);
+            final n = c.codeUnitAt(i + 1);
+            expect(n >= 0xDC00 && n <= 0xDFFF, isTrue);
+            i++;
+          } else {
+            expect(isLow, isFalse);
+          }
+        }
+      }
+    });
+
+    test('切点表与分块结果一致', () {
+      final text = List.generate(30, (i) => '行 $i').join('\n');
+      final starts = TxtChunker.cutStarts(text, size: 40);
+      final chunks = TxtChunker.split(text, size: 40);
+      expect(starts.length, chunks.length);
+      expect(starts.first, 0);
+      expect(TxtChunker.indexOfOffset(starts, text.length - 1),
+          starts.length - 1);
+    });
+  });
+
+  group('大文件在 isolate 里分章', () {
+    test('几十万字也能分完，且章节表正确', () async {
+      final big = List.generate(
+        30000,
+        (i) => '第${i + 1}章 标题${i + 1}\n这是第 ${i + 1} 章的正文，'
+            '放一些字让它有一点长度。',
+      ).join('\n');
+      expect(big.length, greaterThan(400000)); // 确认走了 isolate 分支
+      final book = await TxtBook.parseAsync('big.txt', big);
+      expect(book.chapterCount, 30000);
+      expect(book.chapters.first.start, 0);
+      expect(book.chapters.last.end, book.text.length);
     });
   });
 

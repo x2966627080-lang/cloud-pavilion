@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart' hide Text;
 
@@ -30,8 +31,13 @@ const List<_Skin> _skins = [
 
 /// TXT 小说阅读器
 ///
-/// 分章 → 按屏幕宽高把一章切成页 → PageView 左右翻页；
-/// 朗读用微软「晓晓」，逐句合成边播边预取，读到哪页自动翻到哪页。
+/// 三处位置：章 → 段 → 页。
+/// **段**是排版的最小单位（[TxtBook.segmentStarts]，约 1800 字）：每次只对
+/// 当前段跑 [TxtPaginator]，打开一本几 MB 的书也只需要排一两千字，
+/// 而不是把整本当成一章一次性二分排版（那会阻塞 UI 线程几分钟）。
+///
+/// 翻页是自绘的跟手位移，只渲染当前页 +（拖动时的）相邻页两个 Text，
+/// 页数再多也不会增加内存。朗读换成「当前章」逐句，避免整本切句卡住。
 class TxtReaderPage extends StatefulWidget {
   const TxtReaderPage({super.key, required this.item});
 
@@ -41,8 +47,10 @@ class TxtReaderPage extends StatefulWidget {
   State<TxtReaderPage> createState() => _TxtReaderPageState();
 }
 
-class _TxtReaderPageState extends State<TxtReaderPage> {
-  final PageController _pc = PageController();
+class _TxtReaderPageState extends State<TxtReaderPage>
+    with SingleTickerProviderStateMixin {
+  static const double _hPad = 22;
+  static const double _vPad = 18;
 
   TxtBook? _book;
   String _error = '';
@@ -50,26 +58,43 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
   TxtSettings _s = TxtSettings();
   _Skin _skin = _skins[1];
 
+  // ---- 位置：章 → 段 → 页
   int _chapter = 0;
-  int _page = 0;
-  List<int> _pageStarts = const <int>[];
   String _chapterText = '';
+  List<int> _segStarts = const <int>[0];
+  int _seg = 0;
+  List<int> _pageStarts = const <int>[0];
+  int _page = 0;
+
   Size _layout = Size.zero;
+  bool _needsRelayout = false;
+  int _pendingOffset = 0;
 
-  int _restoreOffset = 0;
+  // ---- 翻页手势 / 动画
+  late final AnimationController _turn;
+  final ValueNotifier<double> _dx = ValueNotifier<double>(0);
+  int _dragDir = 0; // 1 = 下一页，-1 = 上一页
+  String? _incoming;
+  double _animFrom = 0;
+  double _animTo = 0;
 
+  // ---- 朗读
   TtsSpeaker? _tts;
-  List<TxtSentence>? _sentences;
   bool _showTts = false;
 
   Timer? _saveTimer;
-  bool _paginating = false;
 
   @override
   void initState() {
     super.initState();
     _s = TxtStore.settings;
     _skin = _skins[_s.theme.clamp(0, _skins.length - 1)];
+    _turn = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )
+      ..addListener(_onTurnTick)
+      ..addStatusListener(_onTurnStatus);
     _load();
   }
 
@@ -77,9 +102,14 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
   void dispose() {
     _saveTimer?.cancel();
     _tts?.dispose();
-    _pc.dispose();
+    _turn.dispose();
+    _dx.dispose();
     super.dispose();
   }
+
+  // ---------------------------------------------------------------------------
+  // 加载
+  // ---------------------------------------------------------------------------
 
   Future<void> _load() async {
     setState(() {
@@ -88,18 +118,25 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     });
     try {
       final doc = await TxtLoader.load(widget.item);
-      final book = TxtBook.parse(widget.item.name, doc.text);
+      // 大文件在后台 isolate 里分章，避免点开先卡几百毫秒
+      final book = await TxtBook.parseAsync(widget.item.name, doc.text);
       if (!mounted) return;
       final saved = await TxtStore.progress(widget.item.path);
+      if (!mounted) return;
+      final ci = (saved?.chapter ?? 0).clamp(0, book.chapterCount - 1);
+      final text = book.chapterText(ci);
       setState(() {
         _book = book;
         _loading = false;
-        _chapter = (saved?.chapter ?? 0).clamp(0, book.chapterCount - 1);
-        _page = saved?.page ?? 0;
-        _restoreOffset = saved?.offset ?? 0;
-        _chapterText = book.chapterText(_chapter);
+        _chapter = ci;
+        _chapterText = text;
+        _segStarts = TxtBook.segmentStarts(text);
+        _seg = 0;
+        _pageStarts = const <int>[0];
+        _page = 0;
+        _pendingOffset = saved?.offset ?? 0;
+        _needsRelayout = true;
       });
-      // 尺寸出来后再分页，见 LayoutBuilder
     } catch (e) {
       ErrorLog.add(e, StackTrace.current, where: 'TxtReaderPage.load');
       if (!mounted) return;
@@ -116,48 +153,64 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
         color: _skin.ink,
       );
 
-  // ---------- 分页 ----------
+  double get _pageW => math.max(1, _layout.width - _hPad * 2);
+  double get _pageH => math.max(1, _layout.height - _vPad * 2);
 
-  void _paginate(Size size) {
-    final book = _book;
-    if (book == null) return;
-    const hPad = 22.0;
-    const vPad = 18.0;
-    final w = size.width - hPad * 2;
-    final h = size.height - vPad * 2;
-    if (w <= 0 || h <= 0) return;
-    if (_layout == size) return;
-    _layout = size;
-    _paginating = true;
-    final starts = TxtPaginator.pageStarts(_chapterText, _textStyle, w, h);
-    _pageStarts = starts;
-    // 有上次的字符偏移就按偏移定位（换字号 / 换屏幕后页码会变）
-    if (_restoreOffset > 0) {
-      _page = _pageOfOffset(_restoreOffset);
-      _restoreOffset = 0;
+  // ---------------------------------------------------------------------------
+  // 段 / 页
+  // ---------------------------------------------------------------------------
+
+  int get _segStart {
+    if (_segStarts.isEmpty) return 0;
+    return _segStarts[_seg.clamp(0, _segStarts.length - 1)];
+  }
+
+  int get _segEnd {
+    if (_segStarts.isEmpty) return _chapterText.length;
+    final i = _seg.clamp(0, _segStarts.length - 1);
+    return i + 1 < _segStarts.length ? _segStarts[i + 1] : _chapterText.length;
+  }
+
+  int get _chapterStart => _book?.chapters[_chapter].start ?? 0;
+
+  /// 只看当前段排版（这是「不卡」的关键）
+  void _layoutPages({int? keepLocal}) {
+    if (_layout.isEmpty) return;
+    final a = _segStart;
+    final b = _segEnd;
+    if (a >= b) {
+      _pageStarts = const <int>[0];
+      _page = 0;
+      return;
     }
-    _page = _page.clamp(0, starts.length - 1).toInt();
-    _paginating = false;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_pc.hasClients) return;
-      final target = _page.clamp(0, (starts.length - 1).clamp(0, 1 << 30));
-      if (_pc.page?.round() != target) _pc.jumpToPage(target);
-    });
+    final starts = TxtPaginator.pageStarts(
+      _chapterText.substring(a, b),
+      _textStyle,
+      _pageW,
+      _pageH,
+    );
+    _pageStarts = starts.isEmpty ? const <int>[0] : starts;
+    if (keepLocal != null && keepLocal > 0) {
+      _page = _pageIndexOf(keepLocal - a);
+    }
+    _page = _page.clamp(0, _pageStarts.length - 1).toInt();
   }
 
-  String _pageText(int i) {
-    if (_pageStarts.isEmpty) return '';
-    final start = _pageStarts[i];
-    final end = i + 1 < _pageStarts.length ? _pageStarts[i + 1] : _chapterText.length;
-    return _chapterText.substring(start, end);
+  void _syncLayout(Size size) {
+    final changed = _layout != size || _needsRelayout;
+    _layout = size;
+    if (!changed) return;
+    _needsRelayout = false;
+    _layoutPages(keepLocal: _pendingOffset > 0 ? _pendingOffset : null);
+    _pendingOffset = 0;
   }
 
-  int _pageOfOffset(int localOffset) {
+  int _pageIndexOf(int rel) {
     if (_pageStarts.isEmpty) return 0;
     var lo = 0, hi = _pageStarts.length - 1;
     while (lo < hi) {
       final mid = (lo + hi + 1) >> 1;
-      if (_pageStarts[mid] <= localOffset) {
+      if (_pageStarts[mid] <= rel) {
         lo = mid;
       } else {
         hi = mid - 1;
@@ -166,43 +219,178 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     return lo;
   }
 
-  int get _chapterStart => _book?.chapters[_chapter].start ?? 0;
+  int _segIndexOf(int local) {
+    if (_segStarts.isEmpty) return 0;
+    var lo = 0, hi = _segStarts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      if (_segStarts[mid] <= local) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
 
-  // ---------- 目录 / 换章 ----------
+  String _pageText(int i) {
+    if (_pageStarts.isEmpty) return '';
+    final idx = i.clamp(0, _pageStarts.length - 1).toInt();
+    final a = _segStart + _pageStarts[idx];
+    final b = idx + 1 < _pageStarts.length
+        ? _segStart + _pageStarts[idx + 1]
+        : _segEnd;
+    if (a < 0 || b > _chapterText.length || a >= b) return '';
+    return _chapterText.substring(a, b);
+  }
 
-  Future<void> _openChapter(int index, {int offset = 0}) async {
+  String get _currentText => _pageText(_page);
+
+  /// 首/末页文本（用于跨段、跨章预取）
+  String _edgeTextOf(String text, List<int> segs, {required bool last}) {
+    if (text.isEmpty) return '';
+    if (_layout.isEmpty) return '';
+    if (segs.isEmpty) return text;
+    final i = last ? segs.length - 1 : 0;
+    final a = segs[i];
+    final b = i + 1 < segs.length ? segs[i + 1] : text.length;
+    final seg = text.substring(a, b);
+    final starts = TxtPaginator.pageStarts(seg, _textStyle, _pageW, _pageH);
+    if (starts.isEmpty) return seg;
+    if (last) return seg.substring(starts.last);
+    return seg.substring(0, starts.length > 1 ? starts[1] : seg.length);
+  }
+
+  /// 预测往 [dir] 翻一页会看到什么（不改状态）
+  String? _peek(int dir) {
+    if (_layout.isEmpty || _pageStarts.isEmpty) return null;
+    if (dir > 0) {
+      if (_page < _pageStarts.length - 1) return _pageText(_page + 1);
+      if (_seg < _segStarts.length - 1) {
+        final a = _segStarts[_seg + 1];
+        final b = _seg + 2 < _segStarts.length
+            ? _segStarts[_seg + 2]
+            : _chapterText.length;
+        final seg = _chapterText.substring(a, b);
+        final starts = TxtPaginator.pageStarts(seg, _textStyle, _pageW, _pageH);
+        return seg.substring(0, starts.length > 1 ? starts[1] : seg.length);
+      }
+      return _chapterEdgeText(_chapter + 1, last: false);
+    }
+    if (_page > 0) return _pageText(_page - 1);
+    if (_seg > 0) {
+      final a = _segStarts[_seg - 1];
+      final b = _segStarts[_seg];
+      final seg = _chapterText.substring(a, b);
+      final starts = TxtPaginator.pageStarts(seg, _textStyle, _pageW, _pageH);
+      return seg.substring(starts.isEmpty ? 0 : starts.last);
+    }
+    return _chapterEdgeText(_chapter - 1, last: true);
+  }
+
+  String? _chapterEdgeText(int ci, {required bool last}) {
+    final book = _book;
+    if (book == null || ci < 0 || ci >= book.chapterCount) return null;
+    final text = book.chapterText(ci);
+    if (text.isEmpty) return '';
+    return _edgeTextOf(text, TxtBook.segmentStarts(text), last: last);
+  }
+
+  /// 前进 / 后退一页（跨段、跨章自动续上）；到尽头返回 false
+  bool _step(int dir) {
+    final book = _book;
+    if (dir > 0) {
+      if (_page < _pageStarts.length - 1) {
+        _page++;
+        return true;
+      }
+      if (_seg < _segStarts.length - 1) {
+        _seg++;
+        _layoutPages();
+        _page = 0;
+        return true;
+      }
+      if (book != null && _chapter < book.chapterCount - 1) {
+        _openChapter(_chapter + 1);
+        return true;
+      }
+      return false;
+    }
+    if (_page > 0) {
+      _page--;
+      return true;
+    }
+    if (_seg > 0) {
+      _seg--;
+      _layoutPages();
+      _page = _pageStarts.length - 1;
+      return true;
+    }
+    if (book != null && _chapter > 0) {
+      _openChapter(_chapter - 1, atEnd: true);
+      return true;
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 目录 / 换章 / 进度
+  // ---------------------------------------------------------------------------
+
+  /// 切章。[offset] 为章内字符偏移，[atEnd] 为落到最后一页
+  void _openChapter(int index, {int offset = 0, bool atEnd = false}) {
     final book = _book;
     if (book == null) return;
     final ci = index.clamp(0, book.chapterCount - 1);
-    setState(() {
-      _chapter = ci;
-      _chapterText = book.chapterText(ci);
-      _pageStarts = const <int>[];
-      _page = 0;
-      _layout = Size.zero; // 强制重新分页
-    });
-    _paginate(_currentSize);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_pc.hasClients) return;
-      final target = offset > 0 ? _pageOfOffset(offset) : 0;
-      _page = target;
-      _pc.jumpToPage(target);
-    });
+    final text = book.chapterText(ci);
+    _chapter = ci;
+    _chapterText = text;
+    _segStarts = TxtBook.segmentStarts(text);
+    _seg = 0;
+    _page = 0;
+    _needsRelayout = false;
+    final want = atEnd && offset == 0
+        ? math.max(0, text.length - 1)
+        : offset;
+    _pendingOffset = 0;
+    if (_layout.isEmpty) {
+      // 尺寸还没出来：等 LayoutBuilder 里排版时再定位
+      _pendingOffset = want;
+    } else if (want > 0) {
+      _seekLocal(want);
+    } else {
+      _layoutPages();
+    }
+    setState(() {});
     _saveProgress();
   }
 
-  Size _currentSize = Size.zero;
+  /// 跳到章内某个字符位置（朗读跟随 / 恢复进度用）
+  void _seekLocal(int local) {
+    if (_segStarts.isEmpty) return;
+    final seg = _segIndexOf(local);
+    if (seg != _seg) {
+      _seg = seg;
+      _layoutPages(keepLocal: local);
+    } else {
+      _page = _pageIndexOf(local - _segStart);
+      _page = _page.clamp(0, math.max(0, _pageStarts.length - 1)).toInt();
+    }
+  }
+
+  /// 当前页在全书中的字符偏移
+  int get _globalOffset =>
+      _chapterStart +
+      _segStart +
+      (_pageStarts.isEmpty ? 0 : _pageStarts[_page.clamp(0, _pageStarts.length - 1)]);
 
   void _saveProgress() {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 400), () {
-      var off = 0;
-      if (_pageStarts.isNotEmpty) {
-        final idx = _page.clamp(0, _pageStarts.length - 1).toInt();
-        off = _pageStarts[idx];
-      }
-      TxtStore.setProgress(widget.item.path,
-          TxtProgress(_chapter, _page, off));
+      TxtStore.setProgress(
+        widget.item.path,
+        TxtProgress(_chapter, _page, _globalOffset - _chapterStart),
+      );
     });
   }
 
@@ -265,18 +453,144 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     );
   }
 
-  // ---------- 朗读 ----------
+  // ---------------------------------------------------------------------------
+  // 翻页手势
+  // ---------------------------------------------------------------------------
 
-  List<TxtSentence> _allSentences(TxtBook book) {
-    final hit = _sentences;
-    if (hit != null) return hit;
-    final out = <TxtSentence>[];
-    for (final c in book.chapters) {
-      out.addAll(TxtBook.splitSentences(
-          book.text.substring(c.start, c.end), c.start));
+  void _onTurnTick() {
+    final t = Curves.easeOutCubic.transform(_turn.value.clamp(0.0, 1.0));
+    _dx.value = _animFrom + (_animTo - _animFrom) * t;
+  }
+
+  void _onTurnStatus(AnimationStatus s) {
+    if (s == AnimationStatus.completed) _commitTurn();
+  }
+
+  void _commitTurn() {
+    final dir = _dragDir;
+    final turned = _animTo != 0 && dir != 0;
+    _dx.value = 0;
+    _incoming = null;
+    _dragDir = 0;
+    _animTo = 0;
+    if (!turned) {
+      setState(() {});
+      return;
     }
-    _sentences = out;
+    final ok = _step(dir);
+    setState(() {});
+    if (ok) _saveProgress();
+  }
+
+  Future<void> _animateTo(double to) async {
+    _animFrom = _dx.value;
+    _animTo = to;
+    if ((to - _animFrom).abs() < 0.5) {
+      _dx.value = to;
+      _commitTurn();
+      return;
+    }
+    await _turn.forward(from: 0);
+  }
+
+  /// 点一下左右两侧翻页（带滑动动画）
+  Future<void> _turnPage(int dir) async {
+    if (_loading || _turn.isAnimating) return;
+    final w = _layout.width;
+    if (w <= 0) return;
+    _dragDir = dir;
+    final next = _peek(dir);
+    if (next == null) return;
+    _incoming = next;
+    setState(() {});
+    await _animateTo(-dir * w);
+  }
+
+  void _onDragStart(DragStartDetails d) {
+    if (_loading) return;
+    _turn.stop();
+    _dragDir = 0;
+    _incoming = null;
+  }
+
+  void _onDragUpdate(DragUpdateDetails d) {
+    if (_loading) return;
+    final w = _layout.width;
+    if (w <= 0) return;
+    if (_dragDir == 0) {
+      final dx = d.delta.dx;
+      if (dx.abs() < 0.6) return;
+      _dragDir = dx < 0 ? 1 : -1;
+      _incoming = _peek(_dragDir);
+      setState(() {});
+    }
+    var next = _dx.value + d.delta.dx;
+    if (_incoming == null) {
+      // 到头了：只允许一点点回弹感
+      next = next.clamp(-w * 0.09, w * 0.09);
+    } else {
+      next = next.clamp(-w, w);
+    }
+    _dx.value = next;
+  }
+
+  void _onDragEnd(DragEndDetails d) {
+    final w = _layout.width;
+    if (w <= 0) {
+      _dragDir = 0;
+      _incoming = null;
+      _dx.value = 0;
+      return;
+    }
+    final v = d.primaryVelocity ?? 0;
+    final far = _dx.value.abs() > w * 0.22;
+    final fling = v * _dragDir < -650;
+    final commit = _incoming != null && (far || fling);
+    _animateTo(commit ? _dragDir * w * -1 : 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 朗读
+  // ---------------------------------------------------------------------------
+
+  /// 从全书偏移 [global] 起切一批句子（最多约 [maxChars] 字）。
+  ///
+  /// 一次只切一批：整本切句要遍历几百万字符（点朗读直接卡死），
+  /// 整章切在「整本没分章」的书上同理。播完一批 [TtsSpeaker.onQueueEnd]
+  /// 会自动再切下一批，跨章也是连续的。
+  List<TxtSentence> _sentencesFrom(int global, {int maxChars = 4000}) {
+    final book = _book;
+    if (book == null || book.text.isEmpty) return const <TxtSentence>[];
+    final out = <TxtSentence>[];
+    var at = global.clamp(0, book.text.length);
+    var budget = maxChars;
+    while (budget > 0 && at < book.text.length) {
+      final ci = book.chapterIndexAt(at);
+      final c = book.chapters[ci];
+      final start = math.max(at, c.start);
+      final end = math.min(c.end, start + budget);
+      if (start >= end) break;
+      out.addAll(
+          TxtBook.splitSentences(book.text.substring(start, end), start));
+      budget -= (end - start);
+      at = end;
+    }
     return out;
+  }
+
+  /// 一批读完：接着切后面的（书读完了就不再续）
+  void _continueSpeaking() {
+    final tts = _tts;
+    final book = _book;
+    if (tts == null || book == null || !_showTts) return;
+    final last = tts.current;
+    final from = last == null
+        ? _globalOffset
+        : last.offset + last.text.length;
+    if (from >= book.text.length) return;
+    final more = _sentencesFrom(from);
+    if (more.isEmpty) return;
+    tts.append(more);
   }
 
   Future<void> _toggleTts() async {
@@ -285,25 +599,23 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     if (_tts == null) {
       _tts = TtsSpeaker(speed: 1.0);
       _tts!.addListener(_onTtsChanged);
+      _tts!.onQueueEnd = _continueSpeaking;
     }
     final tts = _tts!;
     if (_showTts && (tts.playing || tts.busy)) {
       await tts.pause();
-      setState(() {});
+      if (mounted) setState(() {});
       return;
     }
     if (_showTts && !tts.playing && tts.index >= 0) {
       await tts.resume();
-      setState(() {});
+      if (mounted) setState(() {});
       return;
     }
-    final all = _allSentences(book);
+    final all = _sentencesFrom(_globalOffset);
     if (all.isEmpty) return;
-    // 从当前页的第一个字开始读
-    final offset = _chapterStart +
-        (_pageStarts.isEmpty ? 0 : _pageStarts[_page.clamp(0, _pageStarts.length - 1)]);
-    var idx = all.indexWhere((s) => s.offset >= offset);
-    if (idx < 0) idx = all.length - 1;
+    var idx = all.indexWhere((s) => s.offset >= _globalOffset);
+    if (idx < 0) idx = 0;
     setState(() => _showTts = true);
     await tts.start(all, idx);
   }
@@ -317,15 +629,9 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     if (s != null && tts.playing) {
       final ci = book.chapterIndexAt(s.offset);
       if (ci != _chapter) {
-        final local = s.offset - book.chapters[ci].start;
-        _openChapter(ci, offset: local);
+        _openChapter(ci, offset: s.offset - book.chapters[ci].start);
       } else {
-        final local = s.offset - _chapterStart;
-        final p = _pageOfOffset(local);
-        if (p != _page && _pc.hasClients) {
-          _pc.jumpToPage(p);
-          _page = p;
-        }
+        _seekLocal(s.offset - _chapterStart);
       }
     }
     setState(() {});
@@ -337,10 +643,62 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     setState(() => _showTts = false);
   }
 
-  // ---------- 设置 ----------
+  // ---------------------------------------------------------------------------
+  // 设置
+  // ---------------------------------------------------------------------------
 
-  void _openSettings() {
-    showModalBottomSheet<void>(
+  /// 自定义 TTS 服务地址（留空 = 直连微软晓晓）
+  ///
+  /// 参考 tts-server-android 的思路：把合成交给一个可以自己掌控的服务，
+  /// 微软直连被风控 / 被墙时还有条后路，内网自建也不受证书影响。
+  Future<void> _editCustomTts() async {
+    final c = TextEditingController(text: EdgeTts.customUrl);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('自定义朗读服务'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '留空 = 直连微软晓晓。也可以填一个自建 TTS 服务（例如'
+              ' tts-server-android）的地址，改用它合成。',
+              style: TextStyle(fontSize: 11.5, color: AppColors.ink3),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: c,
+              minLines: 1,
+              maxLines: 3,
+              style: const TextStyle(fontSize: 12),
+              decoration: const InputDecoration(
+                hintText: 'http://192.168.1.10:8880/api/tts?text={text}'
+                    '&engine=edge&voice={voice}&rate={speed}',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await EdgeTts.setCustomUrl(c.text);
+    if (mounted) setState(() {});
+  }
+
+  void _openSettings() {    showModalBottomSheet<void>(
       context: context,
       backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(
@@ -351,10 +709,8 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
           void apply(VoidCallback fn) {
             fn();
             setSheet(() {});
-            setState(() {
-              _layout = Size.zero; // 重新分页
-              _paginate(_currentSize);
-            });
+            // 只在下次 build 时重排当前段（不是整章）
+            setState(() => _needsRelayout = true);
             TxtStore.saveSettings();
           }
 
@@ -456,12 +812,20 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
                     dense: true,
                     leading: Icon(Icons.record_voice_over_outlined,
                         size: 18, color: AppColors.ink2),
-                    title: Text('朗读声音',
+                    title: Text('朗读音源',
                         style: TextStyle(
                             fontSize: 13, color: AppColors.ink)),
-                    subtitle: Text('微软晓晓（zh-CN-XiaoxiaoNeural）',
+                    subtitle: Text(EdgeTts.voiceLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                             fontSize: 11, color: AppColors.ink3)),
+                    trailing: Icon(Icons.chevron_right,
+                        size: 18, color: AppColors.ink3),
+                    onTap: () async {
+                      await _editCustomTts();
+                      if (ctx.mounted) setSheet(() {});
+                    },
                   ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -487,7 +851,9 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
     );
   }
 
-  // ---------- UI ----------
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -500,14 +866,8 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
             Expanded(
               child: LayoutBuilder(
                 builder: (context, c) {
-                  final size = Size(c.maxWidth, c.maxHeight);
-                  _currentSize = size;
-                  if (!_loading && _book != null && _layout != size) {
-                    // 布局尺寸变了（旋转 / 改字号）：重排一次
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted) setState(() => _paginate(size));
-                    });
-                  }
+                  // 同步排版当前段：一两千字，毫秒级，不需要异步等待
+                  _syncLayout(Size(c.maxWidth, c.maxHeight));
                   return _body();
                 },
               ),
@@ -532,7 +892,9 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
           ),
           Expanded(
             child: Text(
-              book == null || _loading ? widget.item.name : book.chapters[_chapter].title,
+              book == null || _loading
+                  ? widget.item.name
+                  : book.chapters[_chapter].title,
               textAlign: TextAlign.center,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -548,6 +910,16 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
             onPressed: _showChapters,
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _pageContent(String text) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: _hPad, vertical: _vPad),
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: Text(text, style: _textStyle),
       ),
     );
   }
@@ -575,86 +947,67 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
         ),
       );
     }
-    if (_paginating || _pageStarts.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    return Stack(
-      children: [
-        PageView.builder(
-          controller: _pc,
-          itemCount: _pageStarts.length,
-          onPageChanged: (i) {
-            setState(() => _page = i);
-            _saveProgress();
-          },
-          itemBuilder: (context, i) => Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
-            child: Text(_pageText(i), style: _textStyle),
-          ),
+
+    final w = _layout.width;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapUp: (d) {
+        final x = d.localPosition.dx;
+        if (x < w * 0.3) {
+          _turnPage(-1);
+        } else if (x > w * 0.7) {
+          _turnPage(1);
+        }
+      },
+      onHorizontalDragStart: _onDragStart,
+      onHorizontalDragUpdate: _onDragUpdate,
+      onHorizontalDragEnd: _onDragEnd,
+      child: ClipRect(
+        child: Stack(
+          children: [
+            if (_incoming != null)
+              Positioned.fill(
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _dx,
+                  builder: (ctx, _, child) => Transform.translate(
+                    offset: Offset(
+                      _dx.value + (_dragDir > 0 ? w : -w),
+                      0,
+                    ),
+                    child: child,
+                  ),
+                  child: _pageContent(_incoming!),
+                ),
+              ),
+            Positioned.fill(
+              child: ValueListenableBuilder<double>(
+                valueListenable: _dx,
+                builder: (ctx, _, child) => Transform.translate(
+                  offset: Offset(_dx.value, 0),
+                  child: child,
+                ),
+                child: _pageContent(_currentText),
+              ),
+            ),
+          ],
         ),
-        // 左右轻点翻页（中间点不动，避免误触）
-        Positioned(
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: 28,
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTap: _prevPage,
-          ),
-        ),
-        Positioned(
-          right: 0,
-          top: 0,
-          bottom: 0,
-          width: 28,
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTap: _nextPage,
-          ),
-        ),
-      ],
+      ),
     );
-  }
-
-  Future<void> _prevPage() async {
-    if (_page > 0) {
-      _pc.previousPage(
-          duration: const Duration(milliseconds: 220), curve: Curves.easeOut);
-      return;
-    }
-    if (_chapter > 0) {
-      // 上一章最后一页
-      await _openChapter(_chapter - 1);
-      await Future<void>.delayed(const Duration(milliseconds: 90));
-      if (!mounted || !_pc.hasClients || _pageStarts.isEmpty) return;
-      final last = _pageStarts.length - 1;
-      _pc.jumpToPage(last);
-      setState(() => _page = last);
-    }
-  }
-
-  void _nextPage() {
-    if (_page < _pageStarts.length - 1) {
-      _pc.nextPage(duration: const Duration(milliseconds: 220), curve: Curves.easeOut);
-      return;
-    }
-    if (_book != null && _chapter < _book!.chapterCount - 1) {
-      _openChapter(_chapter + 1);
-    }
   }
 
   Widget _footer() {
     final book = _book;
-    final pct = book == null || book.chapterCount == 0
+    final pct = book == null || book.text.isEmpty
         ? 0
-        : ((_chapter + 1) / book.chapterCount * 100).round();
+        : (_globalOffset / book.text.length * 100).clamp(0, 100).round();
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 4, 8, 2),
       child: Row(
         children: [
           Text(
-            book == null ? '' : '${_chapter + 1}/${book.chapterCount} 章 · $pct%',
+            book == null
+                ? ''
+                : '${_chapter + 1}/${book.chapterCount} 章 · $pct%',
             style: TextStyle(fontSize: 11, color: _skin.sub),
           ),
           const Spacer(),
@@ -699,7 +1052,8 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
         color: AppColors.surface,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
         boxShadow: const [
-          BoxShadow(color: Color(0x14000000), blurRadius: 12, offset: Offset(0, -2)),
+          BoxShadow(
+              color: Color(0x14000000), blurRadius: 12, offset: Offset(0, -2)),
         ],
       ),
       child: Row(
@@ -732,7 +1086,8 @@ class _TxtReaderPageState extends State<TxtReaderPage> {
             ),
           ),
           IconButton(
-            icon: Icon(Icons.stop_circle_outlined, size: 22, color: AppColors.ink3),
+            icon:
+                Icon(Icons.stop_circle_outlined, size: 22, color: AppColors.ink3),
             onPressed: _stopTts,
           ),
         ],

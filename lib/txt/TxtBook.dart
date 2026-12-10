@@ -1,4 +1,8 @@
+import 'dart:isolate';
+
 import 'package:flutter/material.dart';
+
+import 'TxtChunker.dart';
 
 /// 一个章节
 class TxtChapter {
@@ -51,6 +55,31 @@ class TxtBook {
 
   static TxtBook parse(String name, String raw) {
     final text = normalize(raw);
+    final scan = _scanChapters(text);
+    return _build(name, text, scan.$1, scan.$2);
+  }
+
+  /// 在后台 isolate 里分章。
+  ///
+  /// 几 MB 的 TXT 跑一次多行正则要几百毫秒，放在 UI 线程里就是「点开
+  /// 阅读器先卡一下」。小文件走同步路径，省掉 isolate 启动开销。
+  static Future<TxtBook> parseAsync(String name, String raw) async {
+    if (raw.length < 400000) return parse(name, raw);
+    final r = await Isolate.run(() => () {
+          final text = normalize(raw);
+          final scan = _scanChapters(text);
+          return <Object>[text, scan.$1, scan.$2];
+        }());
+    return _build(
+      name,
+      r[0] as String,
+      r[1] as List<int>,
+      r[2] as List<String>,
+    );
+  }
+
+  /// 扫描章节标题，返回（起点表, 标题表）
+  static (List<int>, List<String>) _scanChapters(String text) {
     final starts = <int>[];
     final titles = <String>[];
     for (final m in chapterRe.allMatches(text)) {
@@ -59,6 +88,11 @@ class TxtBook {
       starts.add(m.start);
       titles.add(title);
     }
+    return (starts, titles);
+  }
+
+  static TxtBook _build(
+      String name, String text, List<int> starts, List<String> titles) {
     // 至少要两处才当作分章，否则正文里偶然出现一行“第一章”会毁掉整本书
     if (starts.length < 2) {
       return TxtBook(name, text, [TxtChapter(name, 0, text.length)]);
@@ -96,6 +130,13 @@ class TxtBook {
     final c = chapters[index];
     return text.substring(c.start, c.end);
   }
+
+  /// 一章切「段」的起点（相对章首，首项恒为 0）。
+  ///
+  /// 分页必须以段为单位：一整本没分章的书会被当成一章，若直接对该章
+  /// 做 TextPainter 二分排版，就是上万次全量布局 —— 打开阅读器直接卡死。
+  static List<int> segmentStarts(String text, {int size = 1800}) =>
+      TxtChunker.cutStarts(text, size: size);
 
   /// 把一章切成句子（。！？…结尾 + 换行），用于逐句朗读
   static List<TxtSentence> splitSentences(String s, int baseOffset,

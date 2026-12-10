@@ -7,6 +7,8 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'package:cloudpavilion/util/SpUtils.dart';
+
 class EdgeTtsException implements Exception {
   EdgeTtsException(this.message);
 
@@ -33,17 +35,65 @@ class EdgeTts {
   /// 公开令牌（Edge 浏览器插件用的，非账号密钥）
   static const String _token = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
 
-  /// 伪装的内核版本：要和 Sec-MS-GEC-Version 一致
-  static const String _ver = '131.0.2903.86';
-
   /// 微软晓晓（中文女声）
   static const String voice = 'zh-CN-XiaoxiaoNeural';
+
+  /// 伪装的内核版本：要和 Sec-MS-GEC-Version 一致。
+  ///
+  /// 微软会随 Edge 发版轮换可接受的版本号，一次被拒就换下一个再试。
+  static const List<String> _versions = <String>[
+    '131.0.2903.86',
+    '132.0.2957.115',
+    '130.0.2849.68',
+  ];
 
   static const String _host =
       'wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1';
 
   /// 单句最多这么长（太长会被服务端截断 / 慢）
   static const int maxChars = 600;
+
+  // ---------------------------------------------------------------------------
+  // 自定义 TTS 服务（可选）
+  // ---------------------------------------------------------------------------
+
+  /// 用户自建 / 第三方 TTS 服务的地址模板。
+  ///
+  /// 填了就不再直连微软，改成 GET 这个地址拿音频 —— 这样可以接
+  /// `tts-server-android` 这类本机 / 局域网服务（它对内网 IP、证书、
+  /// 微软风控都免疫），微软直连被墙时也有后路。
+  ///
+  /// 模板里可用占位符：
+  /// - `{text}`：已 URL 编码的正文
+  /// - `{voice}`：音色名（微软晓晓为 zh-CN-XiaoxiaoNeural）
+  /// - `{rate}`：百分比（`10` = +10%），给用百分数的服务
+  /// - `{speed}`：0~100（`50` = 原速），给 tts-server-android 这类服务
+  ///
+  /// 没写 `{text}` 就自动追加 `?text=`。
+  static String customUrl = '';
+
+  static const String _kCustomUrl = 'tts.customUrl';
+
+  static Future<void> loadCustomUrl() async {
+    try {
+      final v = await SpUtils.getString(_kCustomUrl);
+      customUrl = v;
+    } catch (_) {}
+  }
+
+  static Future<void> setCustomUrl(String url) async {
+    customUrl = url.trim();
+    try {
+      await SpUtils.setString(_kCustomUrl, customUrl);
+    } catch (_) {}
+  }
+
+  /// 设置页显示的音源名
+  static String get voiceLabel {
+    if (customUrl.isEmpty) return '微软晓晓（zh-CN-XiaoxiaoNeural）';
+    final host = Uri.tryParse(customUrl)?.host;
+    return '自定义服务${host == null || host.isEmpty ? '' : '（$host）'}';
+  }
 
   static String _gec() {
     final sec =
@@ -61,19 +111,19 @@ class EdgeTts {
     return List.generate(32, (_) => r.nextInt(16).toRadixString(16)).join();
   }
 
-  static Uri _uri() => Uri.parse('$_host'
+  static Uri _uri(String ver) => Uri.parse('$_host'
       '?Ocp-Apim-Subscription-Key=$_token'
       '&Sec-MS-GEC=${_gec()}'
-      '&Sec-MS-GEC-Version=1-$_ver'
+      '&Sec-MS-GEC-Version=1-$ver'
       '&ConnectionId=${_uuid()}');
 
-  static Map<String, dynamic> _headers() => {
+  static Map<String, dynamic> _headers(String ver) => {
         'Pragma': 'no-cache',
         'Cache-Control': 'no-cache',
         'Origin': 'chrome-extension://jdiccldimpldcbbnlebdacmoajigogld',
         'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                '(KHTML, like Gecko) Chrome/$_ver Safari/537.36 Edg/$_ver',
+                '(KHTML, like Gecko) Chrome/$ver Safari/537.36 Edg/$ver',
         'Accept-Language': 'en-US,en;q=0.9',
       };
 
@@ -85,14 +135,16 @@ class EdgeTts {
       return synthesize(clean.substring(0, maxChars), speed: speed);
     }
 
+    if (customUrl.isNotEmpty) return _synthesizeCustom(clean, speed);
+
     Object? last;
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < _versions.length; attempt++) {
+      final ver = _versions[attempt];
       WebSocket? ws;
       try {
-        ws = await WebSocket.connect(_uri().toString(), headers: _headers())
+        ws = await WebSocket.connect(_uri(ver).toString(), headers: _headers(ver))
             .timeout(const Duration(seconds: 15));
-        final bytes = await _run(ws, clean, speed);
-        return bytes;
+        return await _run(ws, clean, speed);
       } catch (e) {
         last = e;
       } finally {
@@ -100,10 +152,42 @@ class EdgeTts {
           await ws?.close();
         } catch (_) {}
       }
-      // 换一个时间戳令牌重试（5 分钟窗口边界 / 偶发 403）
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+      // 换一个时间戳令牌 / 版本号重试（5 分钟窗口边界、偶发 403）
+      await Future<void>.delayed(const Duration(milliseconds: 400));
     }
     throw EdgeTtsException(_friendly(last));
+  }
+
+  /// 走自定义 HTTP 服务（tts-server-android / Legado 风格）
+  static Future<Uint8List> _synthesizeCustom(
+      String text, double speed) async {
+    final rate = ((speed - 1) * 100).round();
+    final speed100 = (speed * 50).round().clamp(0, 200);
+    var url = customUrl
+        .replaceAll('{text}', Uri.encodeComponent(text))
+        .replaceAll('{voice}', voice)
+        .replaceAll('{rate}', '$rate')
+        .replaceAll('{speed}', '$speed100');
+    if (!customUrl.contains('{text}') && !customUrl.contains('text=')) {
+      url += (url.contains('?') ? '&' : '?') + 'text=${Uri.encodeComponent(text)}';
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set('Accept', 'audio/*,*/*');
+      final resp = await req.close().timeout(const Duration(seconds: 60));
+      if (resp.statusCode != 200) {
+        throw EdgeTtsException('自定义朗读服务返回 ${resp.statusCode}');
+      }
+      final b = await resp
+          .fold<BytesBuilder>(BytesBuilder(copy: false), (p, e) => p..add(e));
+      final bytes = b.takeBytes();
+      if (bytes.isEmpty) throw EdgeTtsException('自定义朗读服务没有返回声音');
+      return bytes;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   static Future<Uint8List> _run(
@@ -170,15 +254,49 @@ class EdgeTts {
     final clean = _clean(text);
     final dir = await _cacheDir();
     final key = sha1
-        .convert(utf8.encode('$voice|$speed|${clean.substring(0, min(clean.length, 80))}|$clean'))
+        .convert(utf8.encode(
+            '$voice|$speed|custom:$customUrl|${clean.substring(0, min(clean.length, 80))}|$clean'))
         .toString();
-    final f = File('${dir.path}${Platform.pathSeparator}$key.mp3');
-    if (await f.exists() && await f.length() > 512) return f;
+    final hit = await _findCache(dir, key);
+    if (hit != null) return hit;
     final bytes = await synthesize(clean, speed: speed);
+    final f = File('${dir.path}${Platform.pathSeparator}$key${_extOf(bytes)}');
     final tmp = File('${f.path}.tmp');
     await tmp.writeAsBytes(bytes, flush: true);
     await tmp.rename(f.path);
     return f;
+  }
+
+  /// 自定义服务可能返回 wav / ogg，按文件头给对的扩展名，
+  /// 否则播放器会按 mp3 解一个 wav 流而失败
+  static String _extOf(Uint8List b) {
+    if (b.length > 4 &&
+        b[0] == 0x52 &&
+        b[1] == 0x49 &&
+        b[2] == 0x46 &&
+        b[3] == 0x46) {
+      return '.wav';
+    }
+    if (b.length > 4 &&
+        b[0] == 0x4F &&
+        b[1] == 0x67 &&
+        b[2] == 0x67 &&
+        b[3] == 0x53) {
+      return '.ogg';
+    }
+    return '.mp3';
+  }
+
+  static Future<File?> _findCache(Directory dir, String key) async {
+    try {
+      await for (final e in dir.list()) {
+        if (e is! File) continue;
+        final name = e.path.split(Platform.pathSeparator).last;
+        if (!name.startsWith('$key.')) continue;
+        if (await e.length() > 512) return e;
+      }
+    } catch (_) {}
+    return null;
   }
 
   static Future<Directory>? _dirFuture;

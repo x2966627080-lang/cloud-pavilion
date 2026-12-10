@@ -5,6 +5,7 @@ import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/api/FileApi.dart';
 import 'package:cloudpavilion/api/UserApi.dart';
 import 'package:cloudpavilion/config/AppPageSurface.dart';
+import 'package:cloudpavilion/config/AppPrefs.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
 import 'package:cloudpavilion/config/L10n.dart';
@@ -240,6 +241,14 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
               value: L10n.isEn ? 'English' : '简体中文',
               onTap: _showLanguageSheet,
             ),
+            SettingRow(
+              icon: Icons.visibility_outlined,
+              iconColor: FileType.VIDEO.fg,
+              iconBg: FileType.VIDEO.bg,
+              label: '列表显示',
+              value: AppPrefs.showEmptyFiles ? '显示全部' : '隐藏上传中',
+              onTap: _showEmptyFilesSheet,
+            ),
           ],
         ),
       ],
@@ -306,6 +315,69 @@ class _AccountState extends State<Account> with AutomaticKeepAliveClientMixin {
         Navigator.pop(ctx);
         if (selected) return;
         await L10n.set(target);
+      },
+    );
+  }
+
+/// 列表显示：是否显示 0 字节（正在上传）的文件
+  ///
+  /// 别人正在上传、还没写完的文件在目录里就是一条 size=0 的记录，
+  /// 显示出来是个没有大小的空文件，点下载只能拿到 0B。
+  /// 默认隐藏，等上传写完（大小不为 0）再出现。
+  void _showEmptyFilesSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 12),
+            const SheetHandle(),
+            const SizedBox(height: 14),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Text('列表显示',
+                  style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.ink)),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 6, 20, 2),
+              child: Text(
+                  '别人正在上传、还没写完的文件在服务器上就是 0 字节，'
+                  '显示出来会是个没有大小的空文件，下载得到 0B。',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.ink3)),
+            ),
+            _emptyTile(ctx, '隐藏上传中的文件（推荐）', false),
+            _emptyTile(ctx, '显示全部文件', true),
+            const SizedBox(height: 10),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyTile(BuildContext ctx, String title, bool show) {
+    final selected = AppPrefs.showEmptyFiles == show;
+    return ListTile(
+      title: Text(title, style: const TextStyle(fontSize: 14)),
+      trailing: selected
+          ? Icon(Icons.check, size: 18, color: AppColors.primary)
+          : null,
+      onTap: () async {
+        Navigator.pop(ctx);
+        if (selected) return;
+        await AppPrefs.setShowEmptyFiles(show);
+        if (!mounted) return;
+        setState(() {});
+        ScaffoldMessenger.of(context)
+            .showSnackBar(appSnack('已切换，重新进入文件夹后生效'));
       },
     );
   }

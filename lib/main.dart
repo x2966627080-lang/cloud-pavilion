@@ -2,6 +2,8 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:cloudpavilion/config/AppText.dart';
 import 'package:flutter/services.dart';
 import 'package:cloudpavilion/config/AppBackground.dart';
+import 'package:cloudpavilion/config/AppPrefs.dart';
+import 'package:cloudpavilion/txt/EdgeTts.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/config/Personalization.dart';
@@ -50,6 +52,10 @@ Future<Widget> bootstrap() async {
       androidNotificationOngoing: true,
     ),
   )) as ReveAudioHandler;
+  // 列表显示偏好（是否显示 0 字节 / 正在上传的文件）
+  await AppPrefs.load();
+  // 自定义朗读服务地址（留空 = 微软晓晓直连）
+  await EdgeTts.loadCustomUrl();
   var isLogin = await SpUtils.getBool("isLogin");
   // 同步初始登录态到全局守卫（未登录进登录页，已登录进主界面）
   AuthState.isLoggedIn.value = isLogin;

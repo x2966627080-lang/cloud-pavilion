@@ -425,7 +425,7 @@ void main() {
     test('游标分页：取 next_token 且 hasMore 为 true', () {
       final page = FileListPage.fromData({
         'files': [
-          {'type': 0, 'name': 'a.txt', 'path': 'cloudreve://my/a.txt'},
+          {'type': 0, 'name': 'a.txt', 'size': 10, 'path': 'cloudreve://my/a.txt'},
         ],
         'pagination': {'page': 0, 'page_size': 100, 'next_token': 'tok'},
       });
@@ -437,7 +437,7 @@ void main() {
     test('末页：next_token 为空且无总数时 hasMore 为 false', () {
       final page = FileListPage.fromData({
         'files': [
-          {'type': 0, 'name': 'a.txt', 'path': 'cloudreve://my/a.txt'},
+          {'type': 0, 'name': 'a.txt', 'size': 10, 'path': 'cloudreve://my/a.txt'},
         ],
         'pagination': {'page': 0, 'page_size': 100},
       });
@@ -448,7 +448,7 @@ void main() {
     test('偏移分页回退：已加载数小于 total_items 时仍有下一页', () {
       final page = FileListPage.fromData({
         'files': [
-          {'type': 0, 'name': 'a.txt', 'path': 'cloudreve://my/a.txt'},
+          {'type': 0, 'name': 'a.txt', 'size': 10, 'path': 'cloudreve://my/a.txt'},
         ],
         'pagination': {'total_items': 10},
       }, loadedBefore: 3);
@@ -459,7 +459,7 @@ void main() {
     test('偏移分页回退：已加载数达到 total_items 时判定末页', () {
       final page = FileListPage.fromData({
         'files': [
-          {'type': 0, 'name': 'a.txt', 'path': 'cloudreve://my/a.txt'},
+          {'type': 0, 'name': 'a.txt', 'size': 10, 'path': 'cloudreve://my/a.txt'},
         ],
         'pagination': {'total_items': 4},
       }, loadedBefore: 3);
@@ -471,6 +471,28 @@ void main() {
       final page = FileListPage.fromData({'files': 'oops'});
       expect(page.items, isEmpty);
       expect(page.hasMore, isFalse);
+    });
+
+    test('默认隐藏 0 字节文件（别人正在上传的占位记录）', () {
+      final page = FileListPage.fromData({
+        'files': [
+          {'type': 0, 'name': 'done.mp4', 'size': 2048, 'path': 'cloudreve://my/done.mp4'},
+          {'type': 0, 'name': 'uploading.mp4', 'size': 0, 'path': 'cloudreve://my/uploading.mp4'},
+          {'type': 1, 'name': 'empty_dir', 'size': 0, 'path': 'cloudreve://my/empty_dir'},
+        ],
+      }, hideEmpty: true);
+      expect(page.items.map((e) => e.name).toList(), ['done.mp4', 'empty_dir']);
+      expect(page.hiddenEmpty, 1);
+    });
+
+    test('打开「显示全部」后 0 字节文件也返回', () {
+      final page = FileListPage.fromData({
+        'files': [
+          {'type': 0, 'name': 'uploading.mp4', 'size': 0, 'path': 'cloudreve://my/uploading.mp4'},
+        ],
+      }, hideEmpty: false);
+      expect(page.items.length, 1);
+      expect(page.hiddenEmpty, 0);
     });
   });
 

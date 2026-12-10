@@ -32,6 +32,10 @@ class TtsSpeaker extends ChangeNotifier {
   String? _error;
   double _speed;
 
+  /// 队列播完时的回调：阅读器在这里续下一批句子（长章节 / 整本一章不分批
+  /// 切句，会一次遍历几十万字符，点朗读就卡住）
+  VoidCallback? onQueueEnd;
+
   /// 代际：切句 / 停止时旧任务的结果直接丢弃
   int _gen = 0;
 
@@ -112,9 +116,22 @@ class TtsSpeaker extends ChangeNotifier {
     if (_index + 1 >= _queue.length) {
       _playing = false;
       notifyListeners();
+      final cb = onQueueEnd;
+      if (cb != null) {
+        // 放到下一个微任务：回调里可能会马上 append + 播放
+        scheduleMicrotask(cb);
+      }
       return;
     }
     await _playAt(_index + 1);
+  }
+
+  /// 在队尾接上一批句子，从原队尾继续读（不打断当前播放）
+  Future<void> append(List<TxtSentence> more) async {
+    if (more.isEmpty) return;
+    final at = _queue.length;
+    _queue = <TxtSentence>[..._queue, ...more];
+    await _playAt(at);
   }
 
   Future<void> pause() async {
