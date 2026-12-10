@@ -61,12 +61,18 @@ class _AppBackgroundState extends State<AppBackground> {
     }
     final hit = SkinImage.cached(path, AppColors.bgImageBlur);
     if (hit != null) {
-      if (!identical(hit, _img)) setState(() => _img = hit);
+      // 图没变但遮罩 / 浓度可能变了：必须重绘一帧。
+      // 以前这里用 identical 判断后直接 return，于是「拖遮罩滑块画面不动」。
+      setState(() {
+        if (!identical(hit, _img)) _img = hit;
+      });
       return;
     }
-    // 拖模糊滑块时每帧都会通知：等手停下来再烘新图，避免连续重渲染
+    // 拖模糊滑块时每帧都会通知：先按原图画着（图本身没变），
+    // 等手稍微停一下再烘新档位，避免连续重解压
+    if (_img != null) setState(() {});
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 90), () {
+    _debounce = Timer(const Duration(milliseconds: 45), () {
       if (!mounted) return;
       final p = AppColors.customBgImage;
       if (p != null && p.isNotEmpty) _load(p, AppColors.bgImageBlur);

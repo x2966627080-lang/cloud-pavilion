@@ -71,7 +71,7 @@ class _BarSkinState extends State<BarSkin> {
     if (!mounted) return;
     _kick(load: false);
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 90), () {
+    _debounce = Timer(const Duration(milliseconds: 45), () {
       if (mounted) _kick(load: true);
     });
   }
@@ -98,7 +98,8 @@ class _BarSkinState extends State<BarSkin> {
   @override
   Widget build(BuildContext context) {
     final path = _path;
-    final img = SkinImage.cached(path, _blur);
+    // 拖动模糊时精确档位还没烘好：用最接近的一档顶着，不会闪成空
+    final img = SkinImage.cached(path, _blur) ?? SkinImage.nearest(path, _blur);
     final imgAlpha =
         (widget.header ? AppColors.headerImageAlpha : AppColors.navImageAlpha)
             .clamp(0.0, 1.0);

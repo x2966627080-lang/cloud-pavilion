@@ -27,13 +27,41 @@ class SkinImage {
   static final Map<String, Future<ui.Image?>> _inflight = {};
   static final List<String> _order = [];
 
-  static String _key(String path, double blur) =>
-      '$path|${blur.round()}';
+  /// 解码后（已缩小到 [_targetW]）的原图缓存。
+  ///
+  /// 拖模糊滑块时只换模糊半径，图本身没变：留着解码结果就只重跑一次模糊，
+  /// 不用再读文件 + 再解一遍 JPEG（那张照片几十毫秒，滑块会一顿一顿的）。
+  static final Map<String, ui.Image> _sources = {};
+  static const int _maxSources = 3;
+
+  static String _key(String path, double blur) => '$path|${blur.round()}';
 
   /// 同步取已烘好的图（有就立刻能画，没有返回 null）
   static ui.Image? cached(String? path, double blur) {
     if (path == null || path.isEmpty) return null;
     return _cache[_key(path, blur)];
+  }
+
+  /// 取同一张图「最接近的模糊档位」。
+  ///
+  /// 拖滑块时目标档位还没烘好，先用上一档顶着：调用方就不会一瞬间退成
+  /// 纯色底（那看起来像背景闪了一下）。
+  static ui.Image? nearest(String? path, double blur) {
+    if (path == null || path.isEmpty) return null;
+    final prefix = '$path|';
+    ui.Image? best;
+    var bestDiff = double.infinity;
+    for (final e in _cache.entries) {
+      if (!e.key.startsWith(prefix)) continue;
+      final b = double.tryParse(e.key.substring(prefix.length));
+      if (b == null) continue;
+      final d = (b - blur).abs();
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = e.value;
+      }
+    }
+    return best;
   }
 
   /// 取图：命中缓存直接返回，否则解码 + 模糊烘一张
@@ -69,18 +97,33 @@ class SkinImage {
     get(path, blur);
   }
 
-  static Future<ui.Image?> _render(String path, double blur) async {
+  /// 解码并缩到 [_targetW]（按路径缓存，拖滑块时复用）
+  static Future<ui.Image?> _source(String path) async {
+    final hit = _sources[path];
+    if (hit != null) return hit;
     final bytes = await File(path).readAsBytes();
     final codec = await ui.instantiateImageCodec(bytes, targetWidth: _targetW);
     final frame = await codec.getNextFrame();
-    final src = frame.image;
     codec.dispose();
-    final w = src.width;
-    final h = src.height;
-    if (w <= 0 || h <= 0) {
-      src.dispose();
+    final img = frame.image;
+    if (img.width <= 0 || img.height <= 0) {
+      img.dispose();
       return null;
     }
+    _sources[path] = img;
+    // 只留最近几张：换背景图 / 顶栏图 / 底栏图时不会无限涨内存
+    while (_sources.length > _maxSources) {
+      _sources.remove(_sources.keys.first);
+    }
+    return img;
+  }
+
+  static Future<ui.Image?> _render(String path, double blur) async {
+    final src = await _source(path);
+    if (src == null) return null;
+    final w = src.width;
+    final h = src.height;
+    if (w <= 0 || h <= 0) return null;
     final recorder = ui.PictureRecorder();
     final dest = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
     final canvas = Canvas(recorder, dest);
@@ -108,7 +151,14 @@ class SkinImage {
     final pic = recorder.endRecording();
     final img = await pic.toImage(w, h);
     pic.dispose();
-    src.dispose();
     return img;
+  }
+
+  /// 测试 / 诊断用：清空所有缓存
+  static void reset() {
+    _cache.clear();
+    _inflight.clear();
+    _order.clear();
+    _sources.clear();
   }
 }

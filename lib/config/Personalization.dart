@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart' hide Text;
@@ -51,6 +52,30 @@ class Personalization {
   /// 单独一条通道：这些值只影响图片层的绘制，不需要重建 MaterialApp
   /// 和整棵主题树——拖滑块时每帧重建 ThemeData 会明显掉帧。
   static final ValueNotifier<int> imageFx = ValueNotifier<int>(0);
+
+  /// 拖滑块时每一帧都会调 setXxx：先把值写进内存 + 通知重绘，
+  /// 落盘合并成一次（SharedPreferences 每次都序列化整个文件，
+  /// 一秒钟写几十遍会明显拖慢拖动）。
+  static Timer? _persistTimer;
+  static final Map<String, double> _pendingDoubles = <String, double>{};
+
+  static void _persistDouble(String key, double v) {
+    _pendingDoubles[key] = v;
+    _persistTimer?.cancel();
+    _persistTimer = Timer(const Duration(milliseconds: 320), _flushDoubles);
+  }
+
+  static void _flushDoubles() {
+    _persistTimer?.cancel();
+    _persistTimer = null;
+    if (_pendingDoubles.isEmpty) return;
+    final pending = Map<String, double>.from(_pendingDoubles);
+    _pendingDoubles.clear();
+    pending.forEach((k, v) {
+      SpUtils.setDouble(k, v);
+    });
+  }
+
 
   // ---------------------------------------------------------------------------
   // 色板（浅色主题给浅色系，深色主题给深色系，避免文字对比度崩掉）
@@ -207,8 +232,8 @@ class Personalization {
     if (AppColors.bgImageBlur <= 0) AppColors.bgImageBlur = 8;
     revision.value++;
     await SpUtils.setString(_kBgImage, dest);
-    await SpUtils.setDouble(_kBgImageBlur, AppColors.bgImageBlur);
-    await SpUtils.setDouble(_kBgImageScrim, AppColors.bgImageScrim);
+    _persistDouble(_kBgImageBlur, AppColors.bgImageBlur);
+    _persistDouble(_kBgImageScrim, AppColors.bgImageScrim);
     _deleteQuietly(old, dest);
     return dest;
   }
@@ -250,13 +275,13 @@ class Personalization {
   static Future<void> setHeaderImageBlur(double v) async {
     AppColors.headerImageBlur = v.clamp(0, 30).toDouble();
     imageFx.value++;
-    await SpUtils.setDouble(_kHeaderBlur, AppColors.headerImageBlur);
+    _persistDouble(_kHeaderBlur, AppColors.headerImageBlur);
   }
 
   static Future<void> setHeaderImageAlpha(double v) async {
     AppColors.headerImageAlpha = v.clamp(0, 1).toDouble();
     imageFx.value++;
-    await SpUtils.setDouble(_kHeaderImgAlpha, AppColors.headerImageAlpha);
+    _persistDouble(_kHeaderImgAlpha, AppColors.headerImageAlpha);
   }
 
   static Future<void> setHeaderFillAlpha(double v) async {
@@ -269,13 +294,13 @@ class Personalization {
   static Future<void> setNavImageBlur(double v) async {
     AppColors.navImageBlur = v.clamp(0, 30).toDouble();
     imageFx.value++;
-    await SpUtils.setDouble(_kNavBlur, AppColors.navImageBlur);
+    _persistDouble(_kNavBlur, AppColors.navImageBlur);
   }
 
   static Future<void> setNavImageAlpha(double v) async {
     AppColors.navImageAlpha = v.clamp(0, 1).toDouble();
     imageFx.value++;
-    await SpUtils.setDouble(_kNavImgAlpha, AppColors.navImageAlpha);
+    _persistDouble(_kNavImgAlpha, AppColors.navImageAlpha);
   }
 
   static Future<void> setNavFillAlpha(double v) async {
@@ -369,6 +394,9 @@ class Personalization {
   }
 
   static Future<void> reset() async {
+    _persistTimer?.cancel();
+    _persistTimer = null;
+    _pendingDoubles.clear();
     final olds = [
       AppColors.customBgImage,
       AppColors.headerImage,
