@@ -116,6 +116,12 @@ class AudioPlayerService extends ChangeNotifier {
   /// 内嵌封面字节（优先显示，不依赖网络）
   Uint8List? coverBytes;
 
+  /// 封面是否还在取（界面显示一个小进度圈）
+  bool coverLoading = false;
+
+  /// 封面来源 / 失败原因（长按封面可看到，方便排查某首歌为什么没图）
+  String? coverDiag;
+
   /// 全站音频库缓存
   List<FileItemModel>? _libraryCache;
   DateTime? _libraryCacheAt;
@@ -251,6 +257,9 @@ class AudioPlayerService extends ChangeNotifier {
     notifyListeners();
 
     final f = playlist[currentIndex];
+    // 元数据 + 封面跟播放源互不依赖：先起这两个请求，别等播放器。
+    // 这样即使这首歌最后放不出来，界面上的歌名和封面也已经在了。
+    unawaited(_refreshMediaInfo(currentIndex));
     try {
       final url = await FileApi.getDownloadUrl(f.path, download: false)
           .timeout(const Duration(seconds: 45));
@@ -264,7 +273,6 @@ class AudioPlayerService extends ChangeNotifier {
       await _player.setVolume(volume);
       await _player.setLoopMode(_loopModeFor(loop));
       ReveAudioHandler.instance?.setCurrentIndex(currentIndex);
-      _refreshMediaInfo(currentIndex);
       if (autoPlay) await _safePlay();
       _prefetchNextCover();
       _evictCacheIfNeeded();
@@ -312,6 +320,8 @@ class AudioPlayerService extends ChangeNotifier {
     currentAlbum = null;
     currentCover = null;
     coverBytes = null;
+    coverDiag = null;
+    coverLoading = false;
   }
 
   Future<void> _safePlay() async {
@@ -387,6 +397,8 @@ class AudioPlayerService extends ChangeNotifier {
     currentAlbum = null;
     currentCover = null;
     coverBytes = null;
+    coverDiag = null;
+    coverLoading = false;
     ReveAudioHandler.instance?.clear();
     _evictCacheIfNeeded();
     notifyListeners();
@@ -450,31 +462,65 @@ class AudioPlayerService extends ChangeNotifier {
     }
   }
 
-  /// 封面：先试服务端缩略图（快、省流量），拿不到再解析内嵌封面。
+  /// 封面：**先解析内嵌专辑图**，再退回服务端缩略图。
   ///
-  /// 自建服务器经常没有音频缩略图（没装 ffmpeg / 没开音频转码），
-  /// 这时靠 [AudioArtwork] 从文件头取专辑图，播放页和通知栏才有封面。
+  /// 顺序很重要：之前先问服务端，服务端只要有响应（哪怕是通用占位图、
+  /// 或者一个很快就 403 的直链）就直接用它，内嵌的真专辑图根本没机会出场，
+  /// 看上去就是「永远没有封面」。现在内嵌优先，拿不到才用服务端。
   Future<void> _loadCover(int index) async {
     if (index != currentIndex) return;
     final f = playlist[index];
-    try {
-      final url = await FileApi.getThumbnailUrl(f.path);
-      if (index != currentIndex) return;
-      if (url != null && url.isNotEmpty) {
-        currentCover = url;
-        coverBytes = null;
-        notifyListeners();
-        ReveAudioHandler.instance?.updateArtwork(index, Uri.parse(url));
-        return;
-      }
-    } catch (_) {}
-
-    final art = await AudioArtwork.of(f.path);
-    if (index != currentIndex || art == null) return;
-    coverBytes = art.bytes;
-    currentCover = null;
+    coverLoading = true;
+    coverDiag = null;
     notifyListeners();
-    ReveAudioHandler.instance?.updateArtwork(index, Uri.file(art.path));
+
+    ArtworkResult art;
+    try {
+      art = await AudioArtwork.probe(f.path);
+    } catch (e) {
+      art = ArtworkResult(null, '解析异常：$e');
+    }
+    if (index != currentIndex) return;
+
+    final img = art.image;
+    if (img != null) {
+      coverBytes = img.bytes;
+      currentCover = null;
+      coverLoading = false;
+      coverDiag = '内嵌封面 · ${art.note}';
+      notifyListeners();
+      ReveAudioHandler.instance?.updateArtwork(index, Uri.file(img.path));
+      return;
+    }
+
+    String? thumb;
+    try {
+      thumb = await FileApi.getThumbnailUrl(f.path);
+    } catch (e) {
+      thumb = null;
+    }
+    if (index != currentIndex) return;
+    if (thumb != null && thumb.isNotEmpty) {
+      currentCover = thumb;
+      coverBytes = null;
+      coverLoading = false;
+      coverDiag = '${art.note} · 用服务端缩略图';
+      notifyListeners();
+      ReveAudioHandler.instance?.updateArtwork(index, Uri.parse(thumb));
+      return;
+    }
+
+    coverLoading = false;
+    coverDiag = '${art.note} · 服务端也没有缩略图';
+    notifyListeners();
+  }
+
+  /// 手动重取封面（长按封面 → 重新获取）
+  Future<void> reloadCover() async {
+    final uri = currentUri;
+    if (uri.isEmpty) return;
+    await AudioArtwork.invalidate(uri);
+    await _loadCover(currentIndex);
   }
 
   // ---------- 下一曲封面预热（WiFi 下） ----------
@@ -486,11 +532,17 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> _prefetchCover(int index, FileItemModel f) async {
+    if (!_isWifi) return; // 移动数据下不预下载
     try {
+      // 下一首的封面：内嵌优先（解析结果会落盘，切歌时直接命中）
+      final art = await AudioArtwork.probe(f.path);
+      if (art.image != null) {
+        ReveAudioHandler.instance?.updateArtwork(index, Uri.file(art.image!.path));
+        return;
+      }
       final thumb = await FileApi.getThumbnailUrl(f.path);
       if (thumb == null || thumb.isEmpty) return;
       ReveAudioHandler.instance?.updateArtwork(index, Uri.parse(thumb));
-      if (!_isWifi) return; // 移动数据下不预下载封面字节
       await AudioService.cacheManager.getSingleFile(thumb);
     } catch (_) {}
   }

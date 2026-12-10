@@ -10,6 +10,7 @@ import 'package:cloudpavilion/api/WorkflowApi.dart';
 import 'package:cloudpavilion/config/AppTheme.dart';
 import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
+import 'package:cloudpavilion/config/ThemeController.dart';
 import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/model/FileListPage.dart';
@@ -632,6 +633,20 @@ class _IndexState extends State<Index>
                 onTap: () {
                   Navigator.pop(ctx);
                   _offlineDownload();
+                },
+              ),
+              // 深浅色一键切换（与「我的 → 外观偏好」同一个开关）
+              _QuickAction(
+                icon: AppColors.dark
+                    ? Icons.light_mode_outlined
+                    : Icons.dark_mode_outlined,
+                color: FileType.AUDIO.fg,
+                bg: FileType.AUDIO.bg,
+                label: AppColors.dark ? '切换到浅色模式' : '切换到深色模式',
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await ThemeController.set(
+                      AppColors.dark ? ThemeMode.light : ThemeMode.dark);
                 },
               ),
             ],

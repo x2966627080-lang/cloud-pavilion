@@ -8,6 +8,7 @@ import 'package:cloudpavilion/audio/Lyric.dart';
 import 'package:cloudpavilion/audio/LyricService.dart';
 import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/AppWidgets.dart';
+import 'package:cloudpavilion/config/ThemeController.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
 import 'package:cloudpavilion/util/DownloadManager.dart';
@@ -20,6 +21,9 @@ import 'package:cloudpavilion/util/SpUtils.dart';
 ///
 /// 数据全部来自 [AudioPlayerService]（状态不归本页所有），本页只负责展示与交互，
 /// 所以进出页面、切后台都不会打断播放。
+///
+/// 配色**跟随应用主题**：深色模式是黑胶 + 黑底，浅色模式是同一个黑胶浮在
+/// 浅色雾面背景上（文字转深色）。顶栏右侧有一个太阳/月亮按钮可以随时切换。
 class AudioPlayerPage extends StatefulWidget {
   const AudioPlayerPage({super.key});
 
@@ -30,15 +34,28 @@ class AudioPlayerPage extends StatefulWidget {
 /// 整屏背景用的模糊滤镜（复用同一个实例，避免反复创建导致重绘）
 final ui.ImageFilter _blurFilter = ui.ImageFilter.blur(sigmaX: 46, sigmaY: 46);
 
-/// 沉浸式的固定配色（不跟随明暗主题：背景是封面模糊图，永远是深色）
-const Color _kFg = Colors.white;
-const Color _kSub = Color(0xB3FFFFFF);
-const Color _kFaint = Color(0x66FFFFFF);
+/// 强调色（两种模式下都用同一个红）
 const Color _kAccent = Color(0xFFEC4141);
+
+/// 浅色模式的墨色
+const Color _kInkLight = Color(0xFF17151E);
 
 class _AudioPlayerPageState extends State<AudioPlayerPage>
     with SingleTickerProviderStateMixin {
   final AudioPlayerService _svc = AudioPlayerService.instance;
+
+  /// 跟随应用主题（用 Theme.of 取，主题一变本页自动重建）
+  bool get _dark => Theme.of(context).brightness == Brightness.dark;
+  Color get _fg => _dark ? Colors.white : _kInkLight;
+  Color get _sub =>
+      _dark ? const Color(0xB3FFFFFF) : _kInkLight.withValues(alpha: 0.62);
+  Color get _faint =>
+      _dark ? const Color(0x66FFFFFF) : _kInkLight.withValues(alpha: 0.38);
+  Color get _glass => _dark
+      ? Colors.white.withValues(alpha: 0.10)
+      : Colors.black.withValues(alpha: 0.055);
+  Color get _pageBg =>
+      _dark ? const Color(0xFF14131A) : const Color(0xFFF6F5FA);
 
   /// 黑胶旋转
   late final AnimationController _spin;
@@ -88,6 +105,11 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
   void _syncDisc() {
     if (_svc.playing && !_spin.isAnimating) _spin.repeat();
     if (!_svc.playing && _spin.isAnimating) _spin.stop();
+  }
+
+  /// 深浅色一键切换
+  void _toggleTheme() {
+    ThemeController.set(_dark ? ThemeMode.light : ThemeMode.dark);
   }
 
   Future<void> _loadLyric(String uri) async {
@@ -142,7 +164,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFF14131A),
+      backgroundColor: _pageBg,
       body: ListenableBuilder(
         listenable: _svc,
         builder: (context, _) {
@@ -154,10 +176,10 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
                   child: Column(
                     children: [
                       _header(),
-                      const Expanded(
+                      Expanded(
                         child: Center(
                           child: Text('暂无播放内容',
-                              style: TextStyle(color: _kSub, fontSize: 14)),
+                              style: TextStyle(color: _sub, fontSize: 14)),
                         ),
                       ),
                     ],
@@ -222,16 +244,19 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
       img = CachedImage(
         url: url,
         fit: BoxFit.cover,
-        placeholder: const ColoredBox(color: Color(0xFF1D1B24)),
-        errorBuilder: (_, __) => const ColoredBox(color: Color(0xFF1D1B24)),
+        placeholder: ColoredBox(color: _dark ? const Color(0xFF1D1B24) : _pageBg),
+        errorBuilder: (_, __) =>
+            ColoredBox(color: _dark ? const Color(0xFF1D1B24) : _pageBg),
       );
     } else {
-      img = const DecoratedBox(
+      img = DecoratedBox(
         decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFF3B2E4A), Color(0xFF14131A)],
+            colors: _dark
+                ? const [Color(0xFF3B2E4A), Color(0xFF14131A)]
+                : const [Color(0xFFE4DEF3), Color(0xFFF6F5FA)],
           ),
         ),
       );
@@ -252,11 +277,17 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: [
-                Colors.black.withValues(alpha: 0.28),
-                Colors.black.withValues(alpha: 0.66),
-                Colors.black.withValues(alpha: 0.82),
-              ],
+              colors: _dark
+                  ? [
+                      Colors.black.withValues(alpha: 0.28),
+                      Colors.black.withValues(alpha: 0.66),
+                      Colors.black.withValues(alpha: 0.82),
+                    ]
+                  : [
+                      Colors.white.withValues(alpha: 0.58),
+                      Colors.white.withValues(alpha: 0.82),
+                      Colors.white.withValues(alpha: 0.93),
+                    ],
               stops: const [0, 0.55, 1],
             ),
           ),
@@ -274,17 +305,24 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
         children: [
           _glassIcon(Icons.keyboard_arrow_down_rounded,
               () => Navigator.pop(context), size: 26),
-          const Expanded(
+          Expanded(
             child: Text(
               '正在播放',
               textAlign: TextAlign.center,
               style: TextStyle(
-                  color: _kFg,
+                  color: _fg,
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
                   letterSpacing: 0.5),
             ),
           ),
+          // 深浅色切换
+          _glassIcon(
+            _dark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+            _toggleTheme,
+            size: 20,
+          ),
+          const SizedBox(width: 6),
           _glassIcon(Icons.queue_music_rounded, _openQueue, size: 22),
         ],
       ),
@@ -293,14 +331,14 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
 
   Widget _glassIcon(IconData icon, VoidCallback onTap, {double size = 22}) {
     return Material(
-      color: Colors.white.withValues(alpha: 0.10),
+      color: _glass,
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.all(8),
-          child: Icon(icon, size: size, color: _kFg),
+          child: Icon(icon, size: size, color: _fg),
         ),
       ),
     );
@@ -320,10 +358,14 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
           key: const ValueKey('cover'),
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            RotationTransition(turns: _spin, child: _disc(side)),
+            // 长按封面：查看封面来源 / 重新获取（排查「这首歌为什么没图」）
+            GestureDetector(
+              onLongPress: _openCoverInfo,
+              child: RotationTransition(turns: _spin, child: _disc(side)),
+            ),
             const SizedBox(height: 14),
             Text('轻点封面查看歌词',
-                style: TextStyle(fontSize: 11, color: _kFaint)),
+                style: TextStyle(fontSize: 11, color: _faint)),
           ],
         );
       },
@@ -347,7 +389,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
               ),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.5),
+                  color: Colors.black.withValues(alpha: _dark ? 0.5 : 0.22),
                   blurRadius: 42,
                   offset: const Offset(0, 18),
                 ),
@@ -395,6 +437,22 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
   }
 
   Widget _coverFallback() {
+    // 还在取封面：转个小圈，让用户知道不是「没封面」而是「正在找」
+    if (_svc.coverLoading) {
+      return ColoredBox(
+        color: const Color(0xFF241F30),
+        child: Center(
+          child: SizedBox(
+            width: 22,
+            height: 22,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: Colors.white.withValues(alpha: 0.6),
+            ),
+          ),
+        ),
+      );
+    }
     return const DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -404,7 +462,25 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
         ),
       ),
       child: Center(
-        child: Icon(Icons.music_note_rounded, size: 52, color: _kFaint),
+        child: Icon(Icons.music_note_rounded,
+            size: 52, color: Color(0x66FFFFFF)),
+      ),
+    );
+  }
+
+  // ---------- 封面信息弹层 ----------
+
+  void _openCoverInfo() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _CoverSheet(
+        diag: _svc.coverDiag ?? '还没开始取封面',
+        hasCover: _svc.coverBytes != null || _svc.currentCover != null,
+        onReload: () {
+          Navigator.pop(ctx);
+          _svc.reloadCover();
+        },
       ),
     );
   }
@@ -414,12 +490,12 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
   Widget _lyricsView() {
     final l = _lyric;
     if (_lyricLoading) {
-      return const Center(
-        key: ValueKey('lyric-loading'),
+      return Center(
+        key: const ValueKey('lyric-loading'),
         child: SizedBox(
           width: 22,
           height: 22,
-          child: CircularProgressIndicator(strokeWidth: 2, color: _kSub),
+          child: CircularProgressIndicator(strokeWidth: 2, color: _sub),
         ),
       );
     }
@@ -431,15 +507,14 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.lyrics_outlined, size: 34, color: _kFaint),
+              Icon(Icons.lyrics_outlined, size: 34, color: _faint),
               const SizedBox(height: 12),
-              const Text('暂无歌词',
-                  style: TextStyle(color: _kSub, fontSize: 14)),
+              Text('暂无歌词', style: TextStyle(color: _sub, fontSize: 14)),
               const SizedBox(height: 6),
               Text(
                 '把同名 .lrc 歌词文件放到歌曲所在文件夹，\n下次播放会自动显示',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11.5, color: _kFaint, height: 1.6),
+                style: TextStyle(fontSize: 11.5, color: _faint, height: 1.6),
               ),
             ],
           ),
@@ -459,8 +534,8 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 6),
                 child: Text(line.text,
-                    style: const TextStyle(
-                        color: _kSub, fontSize: 14, height: 1.7)),
+                    style: TextStyle(
+                        color: _sub, fontSize: 14, height: 1.7)),
               ),
           ],
         ),
@@ -482,7 +557,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
             child: AnimatedDefaultTextStyle(
               duration: const Duration(milliseconds: 220),
               style: TextStyle(
-                color: active ? _kFg : _kFaint,
+                color: active ? _fg : _faint,
                 fontSize: active ? 17 : 15,
                 height: 1.32,
                 fontWeight: active ? FontWeight.w600 : FontWeight.w400,
@@ -518,8 +593,8 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
-            style: const TextStyle(
-                color: _kFg, fontSize: 19, fontWeight: FontWeight.w700),
+            style: TextStyle(
+                color: _fg, fontSize: 19, fontWeight: FontWeight.w700),
           ),
           if (sub.isNotEmpty) ...[
             const SizedBox(height: 5),
@@ -528,7 +603,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
-              style: const TextStyle(color: _kSub, fontSize: 12.5),
+              style: TextStyle(color: _sub, fontSize: 12.5),
             ),
           ],
           if (_svc.error != null) ...[
@@ -557,10 +632,10 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
         SliderTheme(
           data: SliderThemeData(
             trackHeight: 3,
-            activeTrackColor: _kFg,
-            inactiveTrackColor: Colors.white.withValues(alpha: 0.22),
-            thumbColor: _kFg,
-            overlayColor: Colors.white.withValues(alpha: 0.12),
+            activeTrackColor: _fg,
+            inactiveTrackColor: _fg.withValues(alpha: 0.22),
+            thumbColor: _fg,
+            overlayColor: _fg.withValues(alpha: 0.12),
             thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
             overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
             trackShape: const RoundedRectSliderTrackShape(),
@@ -582,9 +657,9 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(_fmt(Duration(seconds: shown.round())),
-                  style: const TextStyle(color: _kSub, fontSize: 11.5)),
+                  style: TextStyle(color: _sub, fontSize: 11.5)),
               Text(_fmt(duration),
-                  style: const TextStyle(color: _kSub, fontSize: 11.5)),
+                  style: TextStyle(color: _sub, fontSize: 11.5)),
             ],
           ),
         ),
@@ -638,7 +713,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
   }) {
     return IconButton(
       iconSize: size,
-      color: onTap == null ? _kFaint : (active ? _kFg : _kFaint),
+      color: onTap == null ? _faint : (active ? _fg : _faint),
       icon: Icon(icon),
       onPressed: onTap,
     );
@@ -646,6 +721,8 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
 
   Widget _playButton() {
     final busy = _svc.buffering || _svc.loading;
+    final bg = _dark ? Colors.white : _kInkLight;
+    final fg = _dark ? const Color(0xFF1A1A1A) : Colors.white;
     return GestureDetector(
       onTap: busy ? null : () => _svc.togglePlay(),
       child: Container(
@@ -653,27 +730,27 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
         height: 68,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: _kFg,
+          color: bg,
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.35),
+              color: Colors.black.withValues(alpha: _dark ? 0.35 : 0.18),
               blurRadius: 24,
               offset: const Offset(0, 8),
             ),
           ],
         ),
         child: busy
-            ? const Padding(
-                padding: EdgeInsets.all(22),
+            ? Padding(
+                padding: const EdgeInsets.all(22),
                 child: CircularProgressIndicator(
-                    strokeWidth: 2.4, color: Color(0xFF1A1A1A)),
+                    strokeWidth: 2.4, color: fg),
               )
             : Icon(
                 _svc.playing
                     ? Icons.pause_rounded
                     : Icons.play_arrow_rounded,
                 size: 36,
-                color: const Color(0xFF1A1A1A),
+                color: fg,
               ),
       ),
     );
@@ -695,6 +772,96 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
 /// 歌词行高（用于估算滚动位置）：两行 15sp 也能放得下
 const double _kLineExtent = 54;
 
+/// 封面信息（长按封面弹出）：显示封面从哪来、为什么没取到，可手动重取
+class _CoverSheet extends StatelessWidget {
+  const _CoverSheet({
+    required this.diag,
+    required this.hasCover,
+    required this.onReload,
+  });
+
+  final String diag;
+  final bool hasCover;
+  final VoidCallback onReload;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final surface = dark ? const Color(0xFF1B1A21) : const Color(0xFFFCFBFE);
+    final fg = dark ? Colors.white : _kInkLight;
+    final sub = dark
+        ? const Color(0x99FFFFFF)
+        : _kInkLight.withValues(alpha: 0.6);
+    return Container(
+      decoration: BoxDecoration(
+        color: surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: fg.withValues(alpha: 0.24),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text('封面',
+                  style: TextStyle(
+                      color: fg, fontSize: 16, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 8),
+              Text(
+                hasCover ? diag : '没有取到封面\n$diag',
+                style: TextStyle(color: sub, fontSize: 12.5, height: 1.6),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.pop(context),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: fg,
+                        side: BorderSide(color: fg.withValues(alpha: 0.18)),
+                        shape: const StadiumBorder(),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                      child: const Text('关闭'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: ElevatedButton(
+                      onPressed: onReload,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _kAccent,
+                        foregroundColor: Colors.white,
+                        shape: const StadiumBorder(),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                      child: const Text('重新获取封面'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 播放列表弹层（网易云那种从底部推上来的队列）
 class _QueueSheet extends StatefulWidget {
   const _QueueSheet();
@@ -708,6 +875,13 @@ class _QueueSheetState extends State<_QueueSheet> {
 
   bool _managing = false;
   final Set<FileItemModel> _selected = <FileItemModel>{};
+
+  bool get _dark => Theme.of(context).brightness == Brightness.dark;
+  Color get _fg => _dark ? Colors.white : _kInkLight;
+  Color get _sub =>
+      _dark ? const Color(0x99FFFFFF) : _kInkLight.withValues(alpha: 0.6);
+  Color get _faint =>
+      _dark ? const Color(0x66FFFFFF) : _kInkLight.withValues(alpha: 0.38);
 
   void _toggle(FileItemModel f) {
     setState(() {
@@ -799,11 +973,12 @@ class _QueueSheetState extends State<_QueueSheet> {
   @override
   Widget build(BuildContext context) {
     final h = MediaQuery.sizeOf(context).height;
+    final surface = _dark ? const Color(0xFF1B1A21) : const Color(0xFFFCFBFE);
     return Container(
       height: h * 0.72,
-      decoration: const BoxDecoration(
-        color: Color(0xFF1B1A21),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      decoration: BoxDecoration(
+        color: surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
       ),
       child: SafeArea(
         top: false,
@@ -814,7 +989,7 @@ class _QueueSheetState extends State<_QueueSheet> {
               width: 36,
               height: 4,
               decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.24),
+                color: _fg.withValues(alpha: 0.24),
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
@@ -824,14 +999,14 @@ class _QueueSheetState extends State<_QueueSheet> {
                 children: [
                   Text(
                     _managing ? '已选 ${_selected.length} 项' : '播放列表',
-                    style: const TextStyle(
-                        color: _kFg,
+                    style: TextStyle(
+                        color: _fg,
                         fontSize: 15,
                         fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(width: 8),
                   Text('${_svc.playlist.length}',
-                      style: const TextStyle(color: _kFaint, fontSize: 12)),
+                      style: TextStyle(color: _faint, fontSize: 12)),
                   const Spacer(),
                   if (_managing)
                     TextButton(
@@ -843,7 +1018,7 @@ class _QueueSheetState extends State<_QueueSheet> {
                     icon: Icon(
                       _managing ? Icons.close : Icons.checklist_rounded,
                       size: 20,
-                      color: _kSub,
+                      color: _sub,
                     ),
                     onPressed: () => setState(() {
                       _managing = !_managing;
@@ -886,7 +1061,7 @@ class _QueueSheetState extends State<_QueueSheet> {
                               horizontal: 10, vertical: 10),
                           decoration: BoxDecoration(
                             color: sel
-                                ? Colors.white.withValues(alpha: 0.10)
+                                ? _fg.withValues(alpha: 0.08)
                                 : Colors.transparent,
                             borderRadius: BorderRadius.circular(12),
                           ),
@@ -898,7 +1073,7 @@ class _QueueSheetState extends State<_QueueSheet> {
                                       ? Icons.check_circle_rounded
                                       : Icons.radio_button_unchecked,
                                   size: 19,
-                                  color: sel ? _kAccent : _kFaint,
+                                  color: sel ? _kAccent : _faint,
                                 ),
                                 const SizedBox(width: 10),
                               ] else ...[
@@ -908,8 +1083,8 @@ class _QueueSheetState extends State<_QueueSheet> {
                                       ? const Icon(Icons.graphic_eq,
                                           size: 16, color: _kAccent)
                                       : Text('${i + 1}',
-                                          style: const TextStyle(
-                                              color: _kFaint, fontSize: 12)),
+                                          style: TextStyle(
+                                              color: _faint, fontSize: 12)),
                                 ),
                                 const SizedBox(width: 8),
                               ],
@@ -926,14 +1101,14 @@ class _QueueSheetState extends State<_QueueSheet> {
                                         fontWeight: cur
                                             ? FontWeight.w600
                                             : FontWeight.w400,
-                                        color: cur ? _kAccent : _kFg,
+                                        color: cur ? _kAccent : _fg,
                                       ),
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
                                       formatBytes(f.size),
-                                      style: const TextStyle(
-                                          color: _kFaint, fontSize: 11),
+                                      style: TextStyle(
+                                          color: _faint, fontSize: 11),
                                     ),
                                   ],
                                 ),
@@ -951,7 +1126,7 @@ class _QueueSheetState extends State<_QueueSheet> {
               Container(
                 decoration: BoxDecoration(
                   border: Border(
-                      top: BorderSide(color: Colors.white.withValues(alpha: 0.06))),
+                      top: BorderSide(color: _fg.withValues(alpha: 0.06))),
                 ),
                 child: Row(
                   children: [
@@ -974,10 +1149,10 @@ class _QueueSheetState extends State<_QueueSheet> {
   Widget _barItem(IconData icon, String label, VoidCallback? onTap,
       {bool danger = false}) {
     final color = onTap == null
-        ? _kFaint
+        ? _faint
         : danger
             ? const Color(0xFFFF6B6B)
-            : _kFg;
+            : _fg;
     return Expanded(
       child: InkWell(
         onTap: onTap,
