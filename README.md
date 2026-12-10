@@ -17,9 +17,6 @@
 
 APK 放在 [Releases](https://github.com/x2966627080-lang/cloudreve-For-Android-APP/releases)：
 
-- 最新版：[v1.5.40](https://github.com/x2966627080-lang/cloudreve-For-Android-APP/releases/tag/v1.5.40)（约 38MB，支持 armeabi-v7a / arm64-v8a，Android 7.0 以上）
-- 从 v1.5.21 及更早版本升级，需要**先卸载再装**（签名换过）；v1.5.22 之后可以直接覆盖升级
-
 ## 主要特点
 
 - **相册直连手机本地**：按日期分组的本机相册，2~6 列可调，点开有放大动画，按住一划就能多选，一批照片能直接上传到指定目录。
