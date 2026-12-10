@@ -22,6 +22,7 @@ import 'package:cloudpavilion/page/preview/AudioPlayerPage.dart';
 import 'package:cloudpavilion/page/preview/PreviewPage.dart';
 import 'package:cloudpavilion/page/tools/FolderPicker.dart';
 import 'package:cloudpavilion/page/tools/OfflineDownloadPage.dart';
+import 'package:cloudpavilion/page/tools/ErrorLogPage.dart';
 import '../../util/AudioPlayerService.dart';
 import '../../util/AppBack.dart';
 import '../../util/CategoryFilter.dart';
@@ -647,6 +648,17 @@ class _IndexState extends State<Index>
                   Navigator.pop(ctx);
                   await ThemeController.set(
                       AppColors.dark ? ThemeMode.light : ThemeMode.dark);
+                },
+              ),
+              // 出错时的调用栈（复制发给开发者定位）
+              _QuickAction(
+                icon: Icons.bug_report_outlined,
+                color: FileType.UNKNOWN.fg,
+                bg: FileType.UNKNOWN.bg,
+                label: '错误日志',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openPage(const ErrorLogPage());
                 },
               ),
             ],

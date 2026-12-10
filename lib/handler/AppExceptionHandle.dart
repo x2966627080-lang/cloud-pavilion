@@ -13,6 +13,7 @@ import 'package:flutter_smart_dialog/src/smart_dialog.dart';
 import '../exception/DebugReportException.dart';
 import 'package:dio/dio.dart';
 import '../util/SpUtils.dart';
+import '../util/ErrorLog.dart';
 
 //全局异常的捕捉
 class AppExceptionHandle {
@@ -59,8 +60,12 @@ class AppExceptionHandle {
     } else if (error is BusinessException) {
       SmartDialog.showToast(errorText(error, '请求失败'));
     } else {
-      // 未知异常：不向用户抛技术细节，但仍打印栈便于排查
-      SmartDialog.showToast(errorText(error, '系统错误'));
+      // 未知异常：不向用户抛技术细节，但要留下栈（界面上可查看 / 复制），
+      // 否则用户截图只有一句「RangeError」，无法定位到具体代码。
+      ErrorLog.add(error, stack);
+      final where = ErrorLog.firstAppFrame(stack);
+      SmartDialog.showToast(
+          where.isEmpty ? errorText(error, '系统错误') : '系统错误 · $where');
       debugPrint(stack.toString());
     }
   }
