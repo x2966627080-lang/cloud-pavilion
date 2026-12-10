@@ -11,7 +11,7 @@
 
 这是一个 **Cloudreve 自建网盘**的 Android 手机客户端，用 Flutter 写。连上你自己的站点，就能在手机上浏览、预览、上传下载和分享文件。
 
-本项目基于 [Miriy-been/cloud-pavilion](https://github.com/Miriy-been/cloud-pavilion)（MIT）二次开发。原作者做的功能框架是完整的，但操作方式不太贴合手机上的使用习惯——返回经常跳错地方、多选要点好几层菜单、手机相册和网盘各管各的。所以这一版保留了原有功能，重点把**日常操作的路数理顺**，用起来顺手一点。
+本项目基于 [Miriy-been/cloud-pavilion](https://github.com/Miriy-been/cloud-pavilion)（MIT）二次开发。原作者做的功能框架是完整的，但各种操作细节非常的不方便且反人类，很多功能没有而且充满BUG。此版本进行深入改造，致力于把这个APP做成一个和手机媒体进行深度互动的APP。（你的手机里什么都不用留下了，全部上传云端吧）
 
 ## 下载
 
