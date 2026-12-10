@@ -348,18 +348,38 @@ class _Entry {
 /// 用**黑名单**而不是白名单：服务端能不能出封面它自己最清楚（它会嗅探内容），
 /// 客户端凭后缀猜只会误伤 —— 图床那种没有扩展名的图片以前就被直接跳过，
 /// 于是整屏都是图标。
+///
+/// **TXT 明确在这里**：文本文件让服务端现场转码毫无意义（只会白等、白占并发），
+/// 首屏那几张图反而被拖慢。文本的渲染交给预览 / 编辑器 / 阅读器自己。
 const Set<String> thumbNoExts = <String>{
-  'txt', 'md', 'log', 'nfo', 'csv', 'json', 'xml', 'html', 'htm', 'js', 'ts',
-  'css', 'srt', 'ass', 'ssa', 'ini', 'yml', 'yaml', 'conf', 'toml', 'bat',
-  'sh', 'py', 'dart', 'java', 'kt', 'c', 'h', 'cpp', 'go', 'rs', 'sql',
+  'txt', 'text', 'md', 'markdown', 'log', 'nfo', 'csv', 'tsv',
+  'json', 'xml', 'html', 'htm', 'js', 'ts', 'css', 'srt', 'ass', 'ssa',
+  'ini', 'yml', 'yaml', 'conf', 'toml', 'bat', 'cmd', 'sh', 'py', 'dart',
+  'java', 'kt', 'c', 'h', 'cpp', 'go', 'rs', 'sql', 'lrc',
   'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso', 'apk', 'exe', 'msi',
   'dmg', 'pkg', 'deb', 'rpm', 'jar', 'ttf', 'otf', 'woff', 'woff2',
 };
+
+/// 纯文本类后缀（不给缩略图，也不需要预览缩略图）
+bool isPlainTextName(String name) {
+  final dot = name.lastIndexOf('.');
+  if (dot < 0 || dot == name.length - 1) return false;
+  final ext = name.substring(dot + 1).toLowerCase();
+  return ext == 'txt' ||
+      ext == 'text' ||
+      ext == 'md' ||
+      ext == 'markdown' ||
+      ext == 'log' ||
+      ext == 'lrc' ||
+      ext == 'srt';
+}
 
 /// 这个文件是否值得尝试缩略图（判不准就试，由服务端决定）
 bool mayHaveThumb(FileItemModel f) {
   if (f.isDir) return false;
   final name = f.name;
+  // 文本 / 字幕：明确不做缩略图（服务端转码对文本没有意义）
+  if (isPlainTextName(name)) return false;
   if (FileType.isImage(f.type, name) ||
       FileType.isVideo(f.type, name) ||
       FileType.isAudio(f.type, name)) {

@@ -10,6 +10,7 @@ import 'package:cloudpavilion/model/FileListPage.dart';
 import 'package:cloudpavilion/config/AppPageSurface.dart';
 import 'package:cloudpavilion/page/preview/AudioPlayerPage.dart';
 import 'package:cloudpavilion/page/preview/PreviewPage.dart';
+import 'package:cloudpavilion/page/txt/TxtOpen.dart';
 import 'package:cloudpavilion/util/AppRoute.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
 
@@ -264,6 +265,10 @@ class _SearchPageState extends State<SearchPage> {
                     builder: (_) => AppPageSurface(
                         child: const AudioPlayerPage())),
               );
+              return;
+            }
+            if (TxtOpen.isTxt(obj)) {
+              TxtOpen.open(context, obj);
               return;
             }
             Navigator.push(

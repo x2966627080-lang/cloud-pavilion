@@ -23,6 +23,7 @@ import 'package:cloudpavilion/page/preview/PreviewPage.dart';
 import 'package:cloudpavilion/page/tools/FolderPicker.dart';
 import 'package:cloudpavilion/page/tools/OfflineDownloadPage.dart';
 import 'package:cloudpavilion/page/tools/ErrorLogPage.dart';
+import 'package:cloudpavilion/page/txt/TxtOpen.dart';
 import '../../util/AudioPlayerService.dart';
 import '../../util/AppBack.dart';
 import '../../util/CategoryFilter.dart';
@@ -1513,6 +1514,13 @@ class _IndexState extends State<Index>
             builder: (_) => AppPageSurface(
                 child: const AudioPlayerPage())),
       );
+      return;
+    }
+    // TXT 走独立的编辑器 / 阅读器（先选打开方式）
+    if (TxtOpen.isTxt(obj)) {
+      TxtOpen.open(context, obj).then((changed) {
+        if (changed && mounted) _refresh();
+      });
       return;
     }
     _openPreview(obj);

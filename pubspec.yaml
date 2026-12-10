@@ -16,7 +16,7 @@ publish_to: "none" # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.7.2+61
+version: 1.8.0+62
 
 environment:
   sdk: ">=3.2.0-134.0.dev <4.0.0"
@@ -46,6 +46,8 @@ dependencies:
   flutter_secure_storage: ^10.3.1
   # 请求
   dio: ^5.3.2
+  # SHA-256（微软朗读接口的令牌计算）
+  crypto: ^3.0.0
   # 本地配置缓存（登录态 / 下载模式等）——必须放 dependencies，
   # 否则 release 构建的 GeneratedPluginRegistrant 不注册该原生插件，
   # 运行时 channel 无法建立连接（启动即卡死）
@@ -92,6 +94,8 @@ flutter:
   # 打包进 App 的资源（仅赞赏码，其余截图仅供 README / GitHub 使用，不进 APK）
   assets:
     - images/赞赏码.png
+    # TXT 解码用的 GBK 码表（126×190，UTF-16 码元）
+    - assets/gbk_table.bin
 
 # App 图标源图配置（dart run flutter_launcher_icons 生成各密度图标）
 flutter_launcher_icons:

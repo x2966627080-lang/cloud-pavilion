@@ -10,6 +10,7 @@ import 'package:cloudpavilion/model/FileListPage.dart';
 import 'package:cloudpavilion/page/index/FileSelectionMixin.dart';
 import 'package:cloudpavilion/page/preview/AudioPlayerPage.dart';
 import 'package:cloudpavilion/page/preview/PreviewPage.dart';
+import 'package:cloudpavilion/page/txt/TxtOpen.dart';
 import 'package:cloudpavilion/util/AudioPlayerService.dart';
 import 'package:cloudpavilion/util/AppRoute.dart';
 import 'package:cloudpavilion/util/CategoryFilter.dart';
@@ -435,6 +436,11 @@ class _CategoryFilesPageState extends State<CategoryFilesPage>
             builder: (_) => AppPageSurface(
                 child: const AudioPlayerPage())),
       );
+      return;
+    }
+    if (TxtOpen.isTxt(obj)) {
+      final changed = await TxtOpen.open(context, obj);
+      if (changed && mounted) afterAction();
       return;
     }
     final refreshed = await Navigator.push<bool?>(

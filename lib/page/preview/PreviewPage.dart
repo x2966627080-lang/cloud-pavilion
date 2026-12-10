@@ -131,7 +131,7 @@ class _PreviewPageState extends State<PreviewPage> {
   static const _imageExts = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'];
   static const _videoExts = ['mp4', 'webm', 'mkv', 'avi', 'mov', '3gp'];
   static const _textExts = [
-    'txt', 'md', 'json', 'js', 'css', 'html', 'xml', 'yaml', 'yml',
+    'md', 'json', 'js', 'css', 'html', 'xml', 'yaml', 'yml',
     'log', 'csv', 'conf', 'ini', 'sh', 'java', 'py', 'go', 'c', 'cpp',
     'h', 'dart', 'ts', 'php', 'rb',
   ];
