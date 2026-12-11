@@ -31,7 +31,6 @@ import '../../util/AppRoute.dart';
 import '../../util/DownloadManager.dart';
 import '../../util/ErrorText.dart';
 import '../../util/SpUtils.dart';
-import '../../util/ThumbDiag.dart';
 import '../../thumb/FolderPreviewService.dart';
 import '../../thumb/ThumbService.dart';
 import '../../util/UploadManager.dart';
@@ -394,12 +393,6 @@ class _IndexState extends State<Index>
                   ),
                 ),
                 ),
-                // 缩略图失败提示条（数量为 0 时自动隐藏）
-                const Positioned(
-                  left: pagePad,
-                  bottom: 10,
-                  child: ThumbRetryPill(),
-                ),
               ],
             ),
           ),
@@ -755,8 +748,6 @@ class _IndexState extends State<Index>
     VoidCallback? apply,
   }) async {
     if (_dirLoading) return;
-    // 换目录：上一目录的缩略图失败数不该挂在新目录上
-    ThumbDiag.reset();
     setState(() {
       _dirLoading = true;
       _loadMoreFailed = false;

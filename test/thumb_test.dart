@@ -179,6 +179,21 @@ void main() {
       expect(l.value.error, contains('没有给出缩略图'));
     });
 
+    test('全部重试不会重发「本来就没有缩略图」的请求', () async {
+      fake.terminalFailures = 1;
+      const uri = 'cloudreve://my/none-retry.png';
+      final l = ThumbService.instance.watch(uri);
+      watchIt(l);
+      ThumbService.instance.ensure(uri);
+
+      await until(() => l.value.failed);
+      expect(fake.calls, 1);
+
+      ThumbService.instance.retryAll();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(fake.calls, 1, reason: '确定没有缩略图的条目不该被「全部重试」拉起来');
+    });
+
     test('被观察时失败会一直重试；无人观察时停手', () async {
       // 无人观察：失败一次后应停下
       fake.delay = const Duration(milliseconds: 5);

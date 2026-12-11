@@ -9,7 +9,6 @@ import 'package:cloudpavilion/config/AppText.dart';
 import 'package:cloudpavilion/config/L10n.dart';
 import 'package:cloudpavilion/exception/BusinessException.dart';
 import 'package:cloudpavilion/util/ImageDiskCache.dart';
-import 'package:cloudpavilion/util/ThumbDiag.dart';
 import 'package:cloudpavilion/thumb/FolderPreviewService.dart';
 import 'package:cloudpavilion/thumb/ThumbService.dart';
 
@@ -283,27 +282,13 @@ class _UriThumbState extends State<UriThumb> {
   @override
   void initState() {
     super.initState();
-    ThumbDiag.retryEpoch.addListener(_onRetryAll);
     _maybeLoad();
   }
 
   @override
   void dispose() {
-    ThumbDiag.retryEpoch.removeListener(_onRetryAll);
     _retryTimer?.cancel();
     super.dispose();
-  }
-
-  void _onRetryAll() {
-    if (!mounted) return;
-    _autoRetry = 0;
-    _relink = 0;
-    _cache.remove(widget.uri);
-    setState(() {
-      _url = null;
-      _tick++;
-    });
-    _load(force: true);
   }
 
   @override
@@ -380,9 +365,11 @@ class _UriThumbState extends State<UriThumb> {
     return f;
   }
 
-  /// 取直链 / 下载最终失败：登记 + 过几秒自己再补一次（最多两轮）
+  /// 取直链 / 下载最终失败：过几秒自己再补一次（最多两轮）。
+  ///
+  /// 不再计入任何全局统计 —— 服务端对「有没有缩略图」并不给确定答案，
+  /// 靠猜只会把本来就没有封面的文件也算成故障。
   void _onLoadFailed(Object e) {
-    ThumbDiag.fail(widget.uri, ThumbDiag.reasonOf(e));
     _scheduleRetry();
   }
 
@@ -437,7 +424,6 @@ class _UriThumbState extends State<UriThumb> {
         errorBuilder: (_, __) => fallback,
         onLinkExpired: _onLinkExpired,
         onError: (e) => _onLoadFailed(e),
-        onLoaded: () => ThumbDiag.ok(widget.uri),
         reloadToken: _tick,
       ),
     );
@@ -2142,101 +2128,5 @@ class _FileDetailSheetState extends State<_FileDetailSheet> {
     String two(int v) => v.toString().padLeft(2, '0');
     return '${l.year}-${two(l.month)}-${two(l.day)} '
         '${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
-  }
-}
-
-/// 「N 张缩略图未加载 · 重试」提示条。
-///
-/// 缩略图是服务端现场转码，忙起来会 503 / 超时；失败如果只是静默变成图标，
-/// 用户只会觉得「这 App 又卡住了」。这里把失败数量摆出来，点开能看到原因分布，
-/// 一键重新排队加载。
-class ThumbRetryPill extends StatelessWidget {
-  const ThumbRetryPill({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<int>(
-      valueListenable: ThumbDiag.pending,
-      builder: (context, n, _) {
-        if (n <= 0) return const SizedBox.shrink();
-        return Material(
-          color: Colors.transparent,
-          child: InkWell(
-            borderRadius: BorderRadius.circular(999),
-            onTap: () => _showDetail(context),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: AppColors.line),
-                boxShadow: const [
-                  BoxShadow(
-                    color: AppColors.shadow,
-                    blurRadius: 16,
-                    offset: Offset(0, 6),
-                  ),
-                ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.image_not_supported_outlined,
-                      size: 15, color: AppColors.ink3),
-                  const SizedBox(width: 6),
-                  Text('$n 张缩略图未加载 · 点此重试',
-                      style: TextStyle(fontSize: 12, color: AppColors.ink2)),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  void _showDetail(BuildContext context) {
-    final items = ThumbDiag.summary.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    showDialog<void>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('缩略图加载失败'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('共 ${ThumbDiag.pending.value} 张没显示出来：'),
-            const SizedBox(height: 8),
-            ...items.map((e) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text('· ${e.key}：${e.value} 张'),
-                )),
-            const SizedBox(height: 10),
-            Text(
-              '多半是服务端生成缩略图来不及（503）或网络超时。'
-              '点「全部重试」会重新排队加载，已加载成功的不会重复下载。',
-              style: TextStyle(fontSize: 12, color: AppColors.ink3),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(c).pop(),
-            child: const Text('关闭'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.of(c).pop();
-              // 让服务层没成功的条目重新开跑，同时通知旧的 UriThumb
-              ThumbService.instance.retryAll();
-              FolderPreviewService.instance.retryAll();
-              ThumbDiag.retryAll();
-            },
-            child: const Text('全部重试'),
-          ),
-        ],
-      ),
-    );
   }
 }

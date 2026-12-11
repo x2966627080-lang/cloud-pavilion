@@ -7,7 +7,6 @@ import 'package:cloudpavilion/enums/FileType.dart';
 import 'package:cloudpavilion/model/FileItemModel.dart';
 import 'package:cloudpavilion/thumb/ThumbSource.dart';
 import 'package:cloudpavilion/util/AsyncGate.dart';
-import 'package:cloudpavilion/util/ThumbDiag.dart';
 
 enum ThumbPhase { idle, loading, ready, failed }
 
@@ -140,7 +139,9 @@ class ThumbService {
   /// 页面上的「全部重试」：所有没成功的一起重来
   void retryAll() {
     for (final e in _entries.values) {
-      if (!e.state.value.ready) e.restart();
+      // 服务端已经明确「没有缩略图」的跳过：重试一万次也是同一个答案，
+      // 全量重来只会把这些无谓请求重新压到服务端上，拖慢真正缺图的那些。
+      if (!e.state.value.ready && !e.noThumb) e.restart();
     }
   }
 
@@ -197,6 +198,13 @@ class _Entry {
   Timer? _timer;
   bool _disposed = false;
 
+  /// 服务端已明确回答「这个文件没有缩略图」（确定性失败）。
+  ///
+  /// 这是答案，不是故障：不进「未加载」统计，也不参与「全部重试」。
+  bool _noThumb = false;
+
+  bool get noThumb => _noThumb;
+
   /// 确保有人在加载。幂等：已就绪 / 正在跑 / 正等着重试都不会重复发起。
   void ensure() {
     if (_disposed) return;
@@ -212,6 +220,8 @@ class _Entry {
     _timer?.cancel();
     _waitingRetry = false;
     _attempt = 0;
+    // 之前可能是「直链 404」被误判成没有缩略图，强制重来时给一次机会
+    _noThumb = false;
     if (_running) {
       // 已经有一条链在跑：等它结束再处理，避免两条链同时写同一个状态
       return;
@@ -268,7 +278,6 @@ class _Entry {
         bytes: got,
         progress: 1,
       );
-      ThumbDiag.ok(uri);
       _owner._remember(uri, got.length);
       return;
     }
@@ -277,12 +286,15 @@ class _Entry {
     if (terminal) {
       _timer?.cancel();
       _waitingRetry = false;
+      // 服务端这一轮明确说没有缩略图（业务码 / 4xx / 空文件）。
+      // 注意：服务端并不可靠地给出这个答案 —— 同一个文件隔一会儿可能又有图，
+      // 所以只是「不再自动重试」，不往任何全局统计里记，也不弹提示。
+      _noThumb = true;
       state.value = ThumbState(
         phase: ThumbPhase.failed,
         error: reason,
         bytes: state.value.bytes,
       );
-      ThumbDiag.fail(uri, reason);
       return;
     }
     // 暂时性失败：前三轮保持「加载中」（服务端现场转码往往就差这几秒），
@@ -295,7 +307,6 @@ class _Entry {
         error: reason,
         bytes: state.value.bytes,
       );
-      ThumbDiag.fail(uri, reason);
     }
     _scheduleRetry();
   }
